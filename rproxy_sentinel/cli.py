@@ -10,7 +10,7 @@ import signal
 import sys
 import urllib.error
 import urllib.request
-from typing import List, Optional
+from typing import Any, List, Optional, Tuple
 
 from .config import (
     BackendConfig,
@@ -208,43 +208,68 @@ async def _run_proxy_until_stopped(config: ProxyConfig) -> None:
     def _trigger_stop() -> None:
         stop_event.set()
 
-    for sig_name in ("SIGINT", "SIGTERM"):
-        sig = getattr(signal, sig_name, None)
-        if sig is not None:
-            try:
-                loop.add_signal_handler(sig, _trigger_stop)
-            except NotImplementedError:
-                # Windows ProactorEventLoop does not support add_signal_handler
-                signal.signal(sig, lambda _s, _f: loop.call_soon_threadsafe(_trigger_stop))
+    loop_signals: List[int] = []
+    previous_handlers: List[Tuple[int, Any]] = []
 
-    await proxy.start()
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, _trigger_stop)
+            loop_signals.append(sig)
+        except NotImplementedError:
+            # Windows ProactorEventLoop does not support add_signal_handler
+            try:
+                prev = signal.getsignal(sig)
+                signal.signal(sig, lambda _s, _f: loop.call_soon_threadsafe(_trigger_stop))
+                previous_handlers.append((sig, prev))
+            except ValueError:
+                pass
+        except ValueError:
+            pass
+
     try:
+        await proxy.start()
         await stop_event.wait()
     finally:
+        for sig in loop_signals:
+            try:
+                loop.remove_signal_handler(sig)
+            except Exception:
+                pass
+        for sig, prev in previous_handlers:
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
         await proxy.stop()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    redact = not args.no_redact_ips
 
     if args.status:
         try:
             output = fetch_status(
                 args.metrics_url,
-                redact_public_ips=not args.no_redact_ips,
+                redact_public_ips=redact,
             )
             print(output)
             return 0
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
-            err = redact_text(str(exc), redact=not args.no_redact_ips)
-            print(f"Failed to query status from {args.metrics_url}: {err}", file=sys.stderr)
+            safe_url = redact_text(args.metrics_url, redact=redact)
+            err = redact_text(str(exc), redact=redact)
+            print(f"Failed to query status from {safe_url}: {err}", file=sys.stderr)
             return 1
 
     try:
         config = build_config_from_args(args)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
+        err = redact_text(str(exc), redact=redact)
+        print(f"Configuration error: {err}", file=sys.stderr)
         return 2
 
     configure_logging(config.log_level, config.redact_public_ips)
@@ -253,4 +278,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         asyncio.run(_run_proxy_until_stopped(config))
     except KeyboardInterrupt:
         pass
+    except OSError as exc:
+        err = redact_text(str(exc), redact=config.redact_public_ips)
+        print(f"Proxy startup error: {err}", file=sys.stderr)
+        return 1
     return 0

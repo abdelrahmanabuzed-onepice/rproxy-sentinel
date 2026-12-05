@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import socket
+import time
 from typing import List, Optional, Set
+
+import pytest
 
 from rproxy_sentinel.circuit_breaker import CircuitState
 from rproxy_sentinel.config import (
@@ -543,7 +547,10 @@ def test_graceful_shutdown_without_task_leaks() -> None:
         await writer.drain()
         assert await asyncio.wait_for(reader.read(1024), timeout=2.0) == b"b0:inflight"
 
+        t_stop_start = time.monotonic()
         await proxy.stop()
+        elapsed_stop = time.monotonic() - t_stop_start
+        assert elapsed_stop < 2.0
         writer.close()
         try:
             await writer.wait_closed()
@@ -567,5 +574,134 @@ def test_graceful_shutdown_without_task_leaks() -> None:
                 break
             await asyncio.sleep(0.01)
         assert lingering == []
+
+    asyncio.run(run())
+
+
+def test_connect_timeout_triggers_failover_and_circuit_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        b0 = EchoServer(tag=b"b0")
+        b1 = EchoServer(tag=b"b1")
+        p0 = await b0.start()
+        p1 = await b1.start()
+
+        real_open_connection = asyncio.open_connection
+
+        async def stalled_open_connection(host: str, port: int, *args: object, **kwargs: object):
+            if port == p0:
+                await asyncio.sleep(5.0)
+            return await real_open_connection(host, port, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "open_connection", stalled_open_connection)
+
+        cfg = ProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            metrics_port=None,
+            strategy="round_robin",
+            connect_timeout=0.1,
+            health_check=HealthCheckConfig(enabled=False),
+            circuit_breaker=CircuitBreakerConfig(failure_threshold=1, recovery_timeout=5.0),
+            backends=[
+                BackendConfig("127.0.0.1", p0, name="slow-b0"),
+                BackendConfig("127.0.0.1", p1, name="fast-b1"),
+            ],
+        )
+        proxy = AsyncTCPReverseProxy(cfg)
+        try:
+            await proxy.start()
+            # Use real_open_connection for the client side so it isn't affected by stall
+            reader, writer = await real_open_connection("127.0.0.1", proxy.listen_port)
+            writer.write(b"hello")
+            await writer.drain()
+            if writer.can_write_eof():
+                writer.write_eof()
+            resp = await asyncio.wait_for(reader.read(1024), timeout=2.0)
+            writer.close()
+            await writer.wait_closed()
+
+            assert resp == b"b1:hello"
+            assert proxy.metrics.backends[0].total_failures == 1
+            assert proxy.metrics.backends[0].last_error == "TimeoutError"
+            assert proxy.metrics.backends[0].circuit_breaker.state is CircuitState.OPEN
+        finally:
+            await proxy.stop()
+            await b0.stop()
+            await b1.stop()
+
+    asyncio.run(run())
+
+
+def test_ipv6_loopback_end_to_end_forwarding() -> None:
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 not supported in this environment")
+    probe_sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    try:
+        probe_sock.bind(("::1", 0))
+    except OSError:
+        pytest.skip("IPv6 ::1 loopback unavailable")
+    finally:
+        probe_sock.close()
+
+    async def run() -> None:
+        b0 = EchoServer(host="::1", tag=b"v6")
+        p0 = await b0.start()
+
+        cfg = ProxyConfig(
+            listen_host="::1",
+            listen_port=0,
+            metrics_host="::1",
+            metrics_port=0,
+            health_check=HealthCheckConfig(enabled=False),
+            backends=[BackendConfig("::1", p0, name="v6-backend")],
+        )
+        proxy = AsyncTCPReverseProxy(cfg)
+        try:
+            await proxy.start()
+            resp = await _send_and_recv("::1", proxy.listen_port, b"ipv6-ping")
+            assert resp == b"v6:ipv6-ping"
+            assert proxy.metrics_port is not None
+        finally:
+            await proxy.stop()
+            await b0.stop()
+
+    asyncio.run(run())
+
+
+def test_partial_start_failure_cleans_up_resources() -> None:
+    async def run() -> None:
+        b0 = EchoServer(tag=b"b0")
+        p0 = await b0.start()
+
+        # Occupy a TCP port so TelemetryServer.start() fails inside proxy.start()
+        occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        occupied_port = occupied.getsockname()[1]
+
+        cfg = ProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            metrics_host="127.0.0.1",
+            metrics_port=occupied_port,
+            health_check=HealthCheckConfig(enabled=True, interval_seconds=0.1),
+            backends=[BackendConfig("127.0.0.1", p0)],
+        )
+        proxy = AsyncTCPReverseProxy(cfg)
+        try:
+            with pytest.raises(OSError):
+                await proxy.start()
+
+            current = asyncio.current_task()
+            proxy_tasks = [
+                t
+                for t in asyncio.all_tasks()
+                if t is not current and not t.done() and t.get_name().startswith("rproxy-")
+            ]
+            assert proxy_tasks == []
+            assert proxy._server is None
+        finally:
+            occupied.close()
+            await b0.stop()
 
     asyncio.run(run())

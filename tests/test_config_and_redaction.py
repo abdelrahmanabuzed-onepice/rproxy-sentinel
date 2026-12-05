@@ -62,7 +62,19 @@ def test_config_validation_rejects_invalid_values() -> None:
     with pytest.raises(ValueError):
         ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "listen_port": 70000})
     with pytest.raises(ValueError):
+        ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "listen_port": True})
+    with pytest.raises(ValueError):
+        ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "listen_host": None})
+    with pytest.raises(ValueError):
         ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "connect_timeout": 0})
+    with pytest.raises(ValueError):
+        ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "connect_timeout": float("nan")})
+    with pytest.raises(ValueError):
+        ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "redact_public_ips": "false"})
+    with pytest.raises(ValueError):
+        ProxyConfig.from_dict({"backends": [{"host": None, "port": 9001}]})
+    with pytest.raises(ValueError):
+        ProxyConfig.from_dict({"backends": [{"host": "127.0.0.1", "port": True}]})
     with pytest.raises(ValueError):
         ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "circuit_breaker": {"failure_threshold": 0}})
 
@@ -71,23 +83,28 @@ def test_public_ip_redaction() -> None:
     # Loopback and RFC1918 private addresses must NOT be redacted
     assert is_public_ip("127.0.0.1") is False
     assert is_public_ip("::1") is False
+    assert is_public_ip("::ffff:127.0.0.1") is False
     assert is_public_ip("10.0.0.5") is False
     assert is_public_ip("192.168.1.20") is False
     assert format_host("127.0.0.1", redact=True) == "127.0.0.1"
 
-    # Non-loopback public IPv4 & IPv6 addresses MUST be redacted when enabled
+    # Non-loopback public IPv4, IPv6, and IPv4-mapped IPv6 MUST be redacted when enabled
     assert is_public_ip("8.8.8.8") is True
     assert is_public_ip("93.184.216.34") is True
     assert is_public_ip("2001:4860:4860::8888") is True
+    assert is_public_ip("::ffff:8.8.8.8") is True
     assert format_host("8.8.8.8", redact=True) == REDACTED_IP
+    assert format_host("::ffff:8.8.8.8", redact=True) == REDACTED_IP
     assert format_host("8.8.8.8", redact=False) == "8.8.8.8"
 
-    raw = "Connect error to 93.184.216.34:443 via 127.0.0.1:8080 and 2001:4860:4860::8888"
+    raw = "Connect error to 93.184.216.34:443 via 127.0.0.1:8080, 2001:4860:4860::8888, and ::ffff:8.8.8.8 (loop ::ffff:127.0.0.1)"
     redacted = redact_text(raw, redact=True)
     assert "93.184.216.34" not in redacted
     assert "2001:4860:4860::8888" not in redacted
+    assert "8.8.8.8" not in redacted
     assert "127.0.0.1:8080" in redacted
-    assert redacted.count(REDACTED_IP) == 2
+    assert "::ffff:127.0.0.1" in redacted
+    assert redacted.count(REDACTED_IP) == 3
 
 
 def test_redacting_log_formatter() -> None:

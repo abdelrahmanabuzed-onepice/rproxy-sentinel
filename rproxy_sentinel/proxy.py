@@ -75,11 +75,17 @@ class AsyncTCPReverseProxy:
         self.metrics.listen_port = self.listen_port
         self._running = True
 
-        self.health_checker.start()
-        if self.telemetry is not None:
-            await self.telemetry.start()
+        try:
+            self.health_checker.start()
+            if self.telemetry is not None:
+                await self.telemetry.start()
+        except Exception:
+            await self.stop()
+            raise
 
         host_label = format_host(self.config.listen_host, redact=self.config.redact_public_ips)
+        if ":" in host_label and not host_label.startswith("["):
+            host_label = f"[{host_label}]"
         logger.info(
             "rproxy-sentinel listening on %s:%d (strategy=%s, backends=%d)",
             host_label,
@@ -89,14 +95,12 @@ class AsyncTCPReverseProxy:
         )
 
     async def stop(self) -> None:
-        if not self._running:
+        if not self._running and self._server is None:
             return
         self._running = False
 
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
-            self._server = None
 
         await self.health_checker.stop()
 
@@ -117,6 +121,10 @@ class AsyncTCPReverseProxy:
                 await asyncio.gather(*still_pending, return_exceptions=True)
 
             self._active_tasks.clear()
+
+        if self._server is not None:
+            await self._server.wait_closed()
+            self._server = None
 
         if self.telemetry is not None:
             await self.telemetry.stop()

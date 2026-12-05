@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional, Set
 from urllib.parse import urlsplit
 
 from .metrics import MetricsCollector
-from .redaction import format_host
+from .redaction import format_host, redact_text
 
 logger = logging.getLogger("rproxy_sentinel.telemetry")
 
@@ -52,19 +52,23 @@ class TelemetryServer:
             self._port,
         )
         host_label = format_host(self._host, redact=self._metrics.redact_public_ips)
+        if ":" in host_label and not host_label.startswith("["):
+            host_label = f"[{host_label}]"
         logger.info("Telemetry HTTP server listening on http://%s:%d", host_label, self.port)
 
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
-            self._server = None
 
         if self._tasks:
             for task in list(self._tasks):
                 task.cancel()
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
             self._tasks.clear()
+
+        if self._server is not None:
+            await self._server.wait_closed()
+            self._server = None
 
         await asyncio.sleep(0)
 
@@ -101,8 +105,8 @@ class TelemetryServer:
         try:
             header_text = raw_head.decode("latin-1")
             request_line = header_text.split("\r\n", 1)[0]
-            parts = request_line.split(" ")
-            if len(parts) < 2:
+            parts = request_line.split()
+            if len(parts) < 2 or not parts[1]:
                 await self._send_json(writer, 400, {"error": "Malformed HTTP request line"})
                 return
 
@@ -134,10 +138,11 @@ class TelemetryServer:
                 snap = self._metrics.snapshot()
                 await self._send_json(writer, 200, snap, head_only=head_only)
             else:
+                safe_path = redact_text(path, redact=self._metrics.redact_public_ips)
                 await self._send_json(
                     writer,
                     404,
-                    {"error": "Not found", "path": path},
+                    {"error": "Not found", "path": safe_path},
                     head_only=head_only,
                 )
         except asyncio.CancelledError:

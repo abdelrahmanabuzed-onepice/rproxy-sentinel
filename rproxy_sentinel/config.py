@@ -3,12 +3,40 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 VALID_STRATEGIES = ("round_robin", "least_connections")
 VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+def _require_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer, got {value!r}")
+    return value
+
+
+def _require_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a number, got {value!r}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    return result
+
+
+def _require_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a boolean, got {value!r}")
+    return value
+
+
+def _require_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string, got {value!r}")
+    return value
 
 
 @dataclass
@@ -45,8 +73,8 @@ class CircuitBreakerConfig:
     def __post_init__(self) -> None:
         if self.failure_threshold < 1:
             raise ValueError("circuit_breaker.failure_threshold must be >= 1")
-        if self.recovery_timeout < 0:
-            raise ValueError("circuit_breaker.recovery_timeout must be >= 0")
+        if not math.isfinite(self.recovery_timeout) or self.recovery_timeout < 0:
+            raise ValueError("circuit_breaker.recovery_timeout must be finite and >= 0")
         if self.half_open_max_calls < 1:
             raise ValueError("circuit_breaker.half_open_max_calls must be >= 1")
         if self.success_threshold < 1:
@@ -64,10 +92,10 @@ class HealthCheckConfig:
     healthy_threshold: int = 1
 
     def __post_init__(self) -> None:
-        if self.interval_seconds <= 0:
-            raise ValueError("health_check.interval_seconds must be > 0")
-        if self.timeout_seconds <= 0:
-            raise ValueError("health_check.timeout_seconds must be > 0")
+        if not math.isfinite(self.interval_seconds) or self.interval_seconds <= 0:
+            raise ValueError("health_check.interval_seconds must be finite and > 0")
+        if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise ValueError("health_check.timeout_seconds must be finite and > 0")
         if self.unhealthy_threshold < 1:
             raise ValueError("health_check.unhealthy_threshold must be >= 1")
         if self.healthy_threshold < 1:
@@ -94,12 +122,14 @@ class ProxyConfig:
     health_check: HealthCheckConfig = field(default_factory=HealthCheckConfig)
 
     def __post_init__(self) -> None:
-        if not self.listen_host or not isinstance(self.listen_host, str):
+        if not isinstance(self.listen_host, str) or not self.listen_host.strip():
             raise ValueError("listen_host must be a non-empty string")
+        self.listen_host = self.listen_host.strip()
         if not isinstance(self.listen_port, int) or isinstance(self.listen_port, bool) or not (0 <= self.listen_port <= 65535):
             raise ValueError(f"listen_port must be between 0 and 65535, got {self.listen_port!r}")
-        if not self.metrics_host or not isinstance(self.metrics_host, str):
+        if not isinstance(self.metrics_host, str) or not self.metrics_host.strip():
             raise ValueError("metrics_host must be a non-empty string")
+        self.metrics_host = self.metrics_host.strip()
         if self.metrics_port is not None:
             if (
                 not isinstance(self.metrics_port, int)
@@ -109,12 +139,12 @@ class ProxyConfig:
                 raise ValueError(f"metrics_port must be None or between 0 and 65535, got {self.metrics_port!r}")
         if self.strategy not in VALID_STRATEGIES:
             raise ValueError(f"strategy must be one of {VALID_STRATEGIES}, got {self.strategy!r}")
-        if self.connect_timeout <= 0:
-            raise ValueError("connect_timeout must be > 0")
-        if self.idle_timeout <= 0:
-            raise ValueError("idle_timeout must be > 0")
-        if self.shutdown_drain_timeout < 0:
-            raise ValueError("shutdown_drain_timeout must be >= 0")
+        if not math.isfinite(self.connect_timeout) or self.connect_timeout <= 0:
+            raise ValueError("connect_timeout must be finite and > 0")
+        if not math.isfinite(self.idle_timeout) or self.idle_timeout <= 0:
+            raise ValueError("idle_timeout must be finite and > 0")
+        if not math.isfinite(self.shutdown_drain_timeout) or self.shutdown_drain_timeout < 0:
+            raise ValueError("shutdown_drain_timeout must be finite and >= 0")
         if self.buffer_size < 1024:
             raise ValueError("buffer_size must be >= 1024")
         self.log_level = self.log_level.upper()
@@ -141,51 +171,55 @@ class ProxyConfig:
                     raise ValueError(f"backends[{idx}] must contain 'host' and 'port'")
                 backends.append(
                     BackendConfig(
-                        host=str(item["host"]),
-                        port=int(item["port"]),
+                        host=_require_str(item["host"], f"backends[{idx}].host"),
+                        port=_require_int(item["port"], f"backends[{idx}].port"),
                         name=item.get("name"),
                     )
                 )
             else:
                 raise ValueError(f"backends[{idx}] must be an object or 'host:port' string")
 
-        cb_raw = raw.get("circuit_breaker") or {}
+        cb_raw = raw.get("circuit_breaker")
+        if cb_raw is None:
+            cb_raw = {}
         if not isinstance(cb_raw, dict):
             raise ValueError("'circuit_breaker' must be an object")
         cb_cfg = CircuitBreakerConfig(
-            failure_threshold=int(cb_raw.get("failure_threshold", 3)),
-            recovery_timeout=float(cb_raw.get("recovery_timeout", 10.0)),
-            half_open_max_calls=int(cb_raw.get("half_open_max_calls", 1)),
-            success_threshold=int(cb_raw.get("success_threshold", 1)),
+            failure_threshold=_require_int(cb_raw.get("failure_threshold", 3), "circuit_breaker.failure_threshold"),
+            recovery_timeout=_require_float(cb_raw.get("recovery_timeout", 10.0), "circuit_breaker.recovery_timeout"),
+            half_open_max_calls=_require_int(cb_raw.get("half_open_max_calls", 1), "circuit_breaker.half_open_max_calls"),
+            success_threshold=_require_int(cb_raw.get("success_threshold", 1), "circuit_breaker.success_threshold"),
         )
 
-        hc_raw = raw.get("health_check") or {}
+        hc_raw = raw.get("health_check")
+        if hc_raw is None:
+            hc_raw = {}
         if not isinstance(hc_raw, dict):
             raise ValueError("'health_check' must be an object")
         hc_cfg = HealthCheckConfig(
-            enabled=bool(hc_raw.get("enabled", True)),
-            interval_seconds=float(hc_raw.get("interval_seconds", 5.0)),
-            timeout_seconds=float(hc_raw.get("timeout_seconds", 2.0)),
-            unhealthy_threshold=int(hc_raw.get("unhealthy_threshold", 2)),
-            healthy_threshold=int(hc_raw.get("healthy_threshold", 1)),
+            enabled=_require_bool(hc_raw.get("enabled", True), "health_check.enabled"),
+            interval_seconds=_require_float(hc_raw.get("interval_seconds", 5.0), "health_check.interval_seconds"),
+            timeout_seconds=_require_float(hc_raw.get("timeout_seconds", 2.0), "health_check.timeout_seconds"),
+            unhealthy_threshold=_require_int(hc_raw.get("unhealthy_threshold", 2), "health_check.unhealthy_threshold"),
+            healthy_threshold=_require_int(hc_raw.get("healthy_threshold", 1), "health_check.healthy_threshold"),
         )
 
         metrics_port_raw = raw.get("metrics_port", 9100)
-        metrics_port = None if metrics_port_raw is None else int(metrics_port_raw)
+        metrics_port = None if metrics_port_raw is None else _require_int(metrics_port_raw, "metrics_port")
 
         return cls(
             backends=backends,
-            listen_host=str(raw.get("listen_host", "127.0.0.1")),
-            listen_port=int(raw.get("listen_port", 8080)),
-            metrics_host=str(raw.get("metrics_host", "127.0.0.1")),
+            listen_host=_require_str(raw.get("listen_host", "127.0.0.1"), "listen_host"),
+            listen_port=_require_int(raw.get("listen_port", 8080), "listen_port"),
+            metrics_host=_require_str(raw.get("metrics_host", "127.0.0.1"), "metrics_host"),
             metrics_port=metrics_port,
-            strategy=str(raw.get("strategy", "round_robin")),
-            connect_timeout=float(raw.get("connect_timeout", 3.0)),
-            idle_timeout=float(raw.get("idle_timeout", 60.0)),
-            shutdown_drain_timeout=float(raw.get("shutdown_drain_timeout", 5.0)),
-            buffer_size=int(raw.get("buffer_size", 65536)),
-            redact_public_ips=bool(raw.get("redact_public_ips", True)),
-            log_level=str(raw.get("log_level", "INFO")),
+            strategy=_require_str(raw.get("strategy", "round_robin"), "strategy"),
+            connect_timeout=_require_float(raw.get("connect_timeout", 3.0), "connect_timeout"),
+            idle_timeout=_require_float(raw.get("idle_timeout", 60.0), "idle_timeout"),
+            shutdown_drain_timeout=_require_float(raw.get("shutdown_drain_timeout", 5.0), "shutdown_drain_timeout"),
+            buffer_size=_require_int(raw.get("buffer_size", 65536), "buffer_size"),
+            redact_public_ips=_require_bool(raw.get("redact_public_ips", True), "redact_public_ips"),
+            log_level=_require_str(raw.get("log_level", "INFO"), "log_level"),
             circuit_breaker=cb_cfg,
             health_check=hc_cfg,
         )

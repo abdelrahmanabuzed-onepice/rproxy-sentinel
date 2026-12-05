@@ -10,7 +10,9 @@ from typing import Optional
 REDACTED_IP = "[REDACTED-IP]"
 
 _IPV4_CANDIDATE_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_IPV6_CANDIDATE_RE = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])")
+_IPV6_CANDIDATE_RE = re.compile(
+    r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?![0-9A-Fa-f:.])"
+)
 
 
 def is_public_ip(value: str) -> bool:
@@ -24,6 +26,9 @@ def is_public_ip(value: str) -> bool:
         addr = ipaddress.ip_address(candidate)
     except ValueError:
         return False
+
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
 
     return bool(
         addr.is_global
@@ -48,18 +53,18 @@ def redact_text(text: str, redact: bool = True) -> str:
     if not redact or not text:
         return text
 
-    def _replace_v4(match: re.Match[str]) -> str:
-        token = match.group(0)
-        return REDACTED_IP if is_public_ip(token) else token
-
     def _replace_v6(match: re.Match[str]) -> str:
         token = match.group(0)
         if ":" not in token:
             return token
         return REDACTED_IP if is_public_ip(token) else token
 
-    result = _IPV4_CANDIDATE_RE.sub(_replace_v4, text)
-    result = _IPV6_CANDIDATE_RE.sub(_replace_v6, result)
+    def _replace_v4(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return REDACTED_IP if is_public_ip(token) else token
+
+    result = _IPV6_CANDIDATE_RE.sub(_replace_v6, text)
+    result = _IPV4_CANDIDATE_RE.sub(_replace_v4, result)
     return result
 
 
