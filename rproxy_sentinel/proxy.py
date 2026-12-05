@@ -173,11 +173,13 @@ class AsyncTCPReverseProxy:
                     break
 
                 backend, acquired_state = selection
+                conn_t0 = asyncio.get_running_loop().time()
                 try:
                     backend_reader, backend_writer = await asyncio.wait_for(
                         asyncio.open_connection(backend.host, backend.port),
                         timeout=self.config.connect_timeout,
                     )
+                    backend.record_connect_latency((asyncio.get_running_loop().time() - conn_t0) * 1000.0)
                     backend.circuit_breaker.record_success(acquired_state)
                     selected_backend = backend
                     break

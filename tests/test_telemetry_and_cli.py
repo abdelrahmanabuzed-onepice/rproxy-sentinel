@@ -63,12 +63,26 @@ def test_telemetry_endpoints_and_ip_redaction() -> None:
             assert metrics_body["strategy"] == "round_robin"
             assert metrics_body["listen_host"] == "127.0.0.1"
             assert metrics_body["backends"][0]["host"] == "127.0.0.1"
+            assert "connect_latency_ms" in metrics_body["backends"][0]
             # Public IPs (including IPv4-mapped IPv6) must be redacted in telemetry JSON
             assert metrics_body["backends"][1]["host"] == REDACTED_IP
             assert metrics_body["backends"][2]["host"] == REDACTED_IP
             serialized = json.dumps(metrics_body)
             assert "93.184.216.34" not in serialized
             assert "8.8.8.8" not in serialized
+
+            def _get_prom_text() -> str:
+                with urllib.request.urlopen(f"{base_url}/prometheus", timeout=3.0) as resp:
+                    assert resp.status == 200
+                    assert "text/plain" in resp.headers.get("Content-Type", "")
+                    return resp.read().decode("utf-8")
+
+            prom_txt = await asyncio.to_thread(_get_prom_text)
+            assert "rproxy_active_connections" in prom_txt
+            assert "rproxy_backend_connect_p95_ms" in prom_txt
+            assert "93.184.216.34" not in prom_txt
+            assert "8.8.8.8" not in prom_txt
+            assert REDACTED_IP in prom_txt
 
             status_404, err_body = await asyncio.to_thread(_http_get, f"{base_url}/backend/8.8.4.4")
             assert status_404 == 404
@@ -155,10 +169,12 @@ def test_cli_subprocess_status_and_graceful_signal_shutdown(tmp_path: Path) -> N
         encoding="utf-8",
     )
 
+    repo_root = str(Path(__file__).resolve().parents[1])
     popen_kwargs = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
+        "cwd": repo_root,
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -195,6 +211,7 @@ def test_cli_subprocess_status_and_graceful_signal_shutdown(tmp_path: Path) -> N
             capture_output=True,
             text=True,
             timeout=5,
+            cwd=repo_root,
         )
         assert status_proc.returncode == 0
         parsed = json.loads(status_proc.stdout)

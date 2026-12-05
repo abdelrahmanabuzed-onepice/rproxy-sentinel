@@ -134,6 +134,15 @@ class TelemetryServer:
                     "uptime_seconds": snap["uptime_seconds"],
                 }
                 await self._send_json(writer, 200, payload, head_only=head_only)
+            elif path in ("/prometheus", "/metrics/prom"):
+                prom_text = self._metrics.to_prometheus()
+                await self._send_text(
+                    writer,
+                    200,
+                    prom_text,
+                    content_type="text/plain; version=0.0.4; charset=utf-8",
+                    head_only=head_only,
+                )
             elif path in ("/metrics", "/status", "/"):
                 snap = self._metrics.snapshot()
                 await self._send_json(writer, 200, snap, head_only=head_only)
@@ -163,11 +172,28 @@ class TelemetryServer:
         payload: Dict[str, Any],
         head_only: bool = False,
     ) -> None:
-        body = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+        await self._send_text(
+            writer,
+            status_code,
+            json.dumps(payload, indent=2) + "\n",
+            content_type="application/json; charset=utf-8",
+            head_only=head_only,
+        )
+
+    async def _send_text(
+        self,
+        writer: asyncio.StreamWriter,
+        status_code: int,
+        text: str,
+        *,
+        content_type: str,
+        head_only: bool = False,
+    ) -> None:
+        body = text.encode("utf-8")
         reason = _HTTP_STATUS_REASONS.get(status_code, "OK")
         headers = (
             f"HTTP/1.1 {status_code} {reason}\r\n"
-            f"Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"Connection: close\r\n"
             f"\r\n"

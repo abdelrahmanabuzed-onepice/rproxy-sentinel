@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 from .circuit_breaker import CircuitBreaker, CircuitState
 from .config import BackendConfig, CircuitBreakerConfig
@@ -28,6 +29,34 @@ class BackendState:
     consecutive_health_successes: int = 0
     last_error: Optional[str] = None
     last_checked_at: Optional[float] = None
+    connect_latencies_ms: Deque[float] = field(default_factory=lambda: deque(maxlen=256))
+
+    def record_connect_latency(self, latency_ms: float) -> None:
+        """Record upstream TCP connect duration in milliseconds (bounded ring buffer)."""
+        self.connect_latencies_ms.append(round(max(0.0, float(latency_ms)), 3))
+
+    def connect_latency_summary(self) -> Dict[str, Optional[float]]:
+        """Compute avg, p50, p95, and max connect latency in milliseconds."""
+        if not self.connect_latencies_ms:
+            return {"avg_ms": None, "p50_ms": None, "p95_ms": None, "max_ms": None}
+        ordered = sorted(self.connect_latencies_ms)
+        n = len(ordered)
+
+        def _pct(q: float) -> float:
+            if n == 1:
+                return ordered[0]
+            pos = q * (n - 1)
+            lo = int(pos)
+            hi = min(lo + 1, n - 1)
+            frac = pos - lo
+            return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+        return {
+            "avg_ms": round(sum(ordered) / n, 3),
+            "p50_ms": round(_pct(0.50), 3),
+            "p95_ms": round(_pct(0.95), 3),
+            "max_ms": round(ordered[-1], 3),
+        }
 
     @property
     def host(self) -> str:
@@ -61,6 +90,7 @@ class BackendState:
             if self.last_error is not None
             else None,
             "last_checked_at": self.last_checked_at,
+            "connect_latency_ms": self.connect_latency_summary(),
         }
 
 
@@ -136,3 +166,39 @@ class MetricsCollector:
             "total_backends": total_count,
             "backends": backend_dicts,
         }
+
+    def to_prometheus(self) -> str:
+        """Render Prometheus v0.0.4 text exposition metrics with redacted hosts."""
+        snap = self.snapshot()
+        lines = [
+            "# HELP rproxy_active_connections Current active proxied client connections.",
+            "# TYPE rproxy_active_connections gauge",
+            f"rproxy_active_connections {snap['active_connections']}",
+            "# HELP rproxy_total_connections Total proxied client connections accepted.",
+            "# TYPE rproxy_total_connections counter",
+            f"rproxy_total_connections {snap['total_connections']}",
+            "# HELP rproxy_total_errors Total upstream selection or relay errors.",
+            "# TYPE rproxy_total_errors counter",
+            f"rproxy_total_errors {snap['total_errors']}",
+            "# HELP rproxy_healthy_backends Number of currently healthy backends.",
+            "# TYPE rproxy_healthy_backends gauge",
+            f"rproxy_healthy_backends {snap['healthy_backends']}",
+            "# HELP rproxy_backend_healthy Upstream backend health state (1=healthy, 0=unhealthy).",
+            "# TYPE rproxy_backend_healthy gauge",
+            "# HELP rproxy_backend_bytes_in Total bytes sent to upstream backend.",
+            "# TYPE rproxy_backend_bytes_in counter",
+            "# HELP rproxy_backend_bytes_out Total bytes received from upstream backend.",
+            "# TYPE rproxy_backend_bytes_out counter",
+            "# HELP rproxy_backend_connect_p95_ms Upstream TCP connect latency p95 in milliseconds.",
+            "# TYPE rproxy_backend_connect_p95_ms gauge",
+        ]
+        for b in snap["backends"]:
+            lbl = str(b["id"]).replace("\\", "\\\\").replace('"', '\\"')
+            tag = f'backend="{lbl}",index="{b["index"]}"'
+            healthy_val = 1 if (b["healthy"] and b["circuit_state"] != "open") else 0
+            lines.append(f"rproxy_backend_healthy{{{tag}}} {healthy_val}")
+            lines.append(f"rproxy_backend_bytes_in{{{tag}}} {b['bytes_in']}")
+            lines.append(f"rproxy_backend_bytes_out{{{tag}}} {b['bytes_out']}")
+            p95 = (b.get("connect_latency_ms") or {}).get("p95_ms")
+            lines.append(f"rproxy_backend_connect_p95_ms{{{tag}}} {p95 if p95 is not None else 0}")
+        return "\n".join(lines) + "\n"
