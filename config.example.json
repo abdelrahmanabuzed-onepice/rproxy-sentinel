@@ -1,0 +1,38 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8080,
+  "metrics_host": "127.0.0.1",
+  "metrics_port": 9100,
+  "strategy": "round_robin",
+  "connect_timeout": 3.0,
+  "idle_timeout": 60.0,
+  "shutdown_drain_timeout": 5.0,
+  "buffer_size": 65536,
+  "redact_public_ips": true,
+  "log_level": "INFO",
+  "circuit_breaker": {
+    "failure_threshold": 3,
+    "recovery_timeout": 10.0,
+    "half_open_max_calls": 1,
+    "success_threshold": 1
+  },
+  "health_check": {
+    "enabled": true,
+    "interval_seconds": 5.0,
+    "timeout_seconds": 2.0,
+    "unhealthy_threshold": 2,
+    "healthy_threshold": 1
+  },
+  "backends": [
+    {
+      "name": "upstream-1",
+      "host": "127.0.0.1",
+      "port": 9001
+    },
+    {
+      "name": "upstream-2",
+      "host": "127.0.0.1",
+      "port": 9002
+    }
+  ]
+}
