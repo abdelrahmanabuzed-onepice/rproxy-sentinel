@@ -12,6 +12,57 @@ from .config import BackendConfig, CircuitBreakerConfig
 from .redaction import format_host, redact_text
 
 
+class FixedWindowRateTracker:
+    """Fixed-memory O(1) monotonic sliding-window counter for errors and rejections."""
+
+    def __init__(self, bucket_seconds: float = 5.0, bucket_count: int = 12) -> None:
+        self._bucket_seconds = max(0.5, float(bucket_seconds))
+        self._bucket_count = max(1, int(bucket_count))
+        self._error_buckets: List[int] = [0] * self._bucket_count
+        self._reject_buckets: List[int] = [0] * self._bucket_count
+        self._bucket_ids: List[int] = [-1] * self._bucket_count
+
+    @property
+    def window_seconds(self) -> float:
+        return round(self._bucket_seconds * self._bucket_count, 3)
+
+    def _slot(self, now: float) -> int:
+        bucket_id = int(now // self._bucket_seconds)
+        idx = bucket_id % self._bucket_count
+        if self._bucket_ids[idx] != bucket_id:
+            self._bucket_ids[idx] = bucket_id
+            self._error_buckets[idx] = 0
+            self._reject_buckets[idx] = 0
+        return idx
+
+    def record_error(self, now: Optional[float] = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        self._error_buckets[self._slot(ts)] += 1
+
+    def record_rejected(self, now: Optional[float] = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        self._reject_buckets[self._slot(ts)] += 1
+
+    def stats(self, now: Optional[float] = None) -> Dict[str, Any]:
+        ts = time.monotonic() if now is None else float(now)
+        current_id = int(ts // self._bucket_seconds)
+        recent_errors = 0
+        recent_rejected = 0
+        for idx in range(self._bucket_count):
+            bid = self._bucket_ids[idx]
+            if bid >= 0 and (current_id - bid) < self._bucket_count:
+                recent_errors += self._error_buckets[idx]
+                recent_rejected += self._reject_buckets[idx]
+        win = self.window_seconds
+        return {
+            "window_seconds": win,
+            "recent_errors": recent_errors,
+            "recent_rejected": recent_rejected,
+            "errors_per_sec": round(recent_errors / win, 3),
+            "rejections_per_sec": round(recent_rejected / win, 3),
+        }
+
+
 @dataclass
 class BackendState:
     """Mutable runtime state and telemetry for a single upstream backend."""
@@ -29,7 +80,33 @@ class BackendState:
     consecutive_health_successes: int = 0
     last_error: Optional[str] = None
     last_checked_at: Optional[float] = None
+    last_checked_monotonic: Optional[float] = None
+    last_success_monotonic: Optional[float] = None
+    health_check_interval_seconds: Optional[float] = None
     connect_latencies_ms: Deque[float] = field(default_factory=lambda: deque(maxlen=256))
+
+    def check_age_seconds(self, now: Optional[float] = None) -> Optional[float]:
+        """Return monotonic age in seconds since the last probe or live connect."""
+        latest: Optional[float] = self.last_checked_monotonic
+        if self.last_success_monotonic is not None and (latest is None or self.last_success_monotonic > latest):
+            latest = self.last_success_monotonic
+        if latest is None:
+            return None
+        ts = time.monotonic() if now is None else float(now)
+        return round(max(0.0, ts - latest), 3)
+
+    def is_stale(self, max_stale_seconds: Optional[float] = None, now: Optional[float] = None) -> bool:
+        """Return True if active health checks are enabled and freshness expired."""
+        interval = self.health_check_interval_seconds
+        threshold = max_stale_seconds
+        if threshold is None:
+            if interval is None:
+                return False
+            threshold = max(15.0, 3.0 * float(interval))
+        age = self.check_age_seconds(now=now)
+        if age is None:
+            return interval is not None
+        return age > float(threshold)
 
     def record_connect_latency(self, latency_ms: float) -> None:
         """Record upstream TCP connect duration in milliseconds (bounded ring buffer)."""
@@ -90,6 +167,8 @@ class BackendState:
             if self.last_error is not None
             else None,
             "last_checked_at": self.last_checked_at,
+            "check_age_seconds": self.check_age_seconds(),
+            "stale": self.is_stale(),
             "connect_latency_ms": self.connect_latency_summary(),
         }
 
@@ -108,7 +187,19 @@ class MetricsCollector:
     total_bytes_in: int = 0
     total_bytes_out: int = 0
     total_errors: int = 0
+    total_rejected: int = 0
+    rate_tracker: FixedWindowRateTracker = field(default_factory=FixedWindowRateTracker)
     backends: List[BackendState] = field(default_factory=list)
+
+    def record_error(self) -> None:
+        self.total_errors += 1
+        self.rate_tracker.record_error()
+
+    def record_rejected(self, count_as_error: bool = True) -> None:
+        self.total_rejected += 1
+        self.rate_tracker.record_rejected()
+        if count_as_error:
+            self.record_error()
 
     @classmethod
     def from_configs(
@@ -119,12 +210,14 @@ class MetricsCollector:
         listen_host: str,
         listen_port: int,
         redact_public_ips: bool = True,
+        health_check_interval_seconds: Optional[float] = None,
     ) -> "MetricsCollector":
         states = [
             BackendState(
                 index=idx,
                 config=backend,
                 circuit_breaker=CircuitBreaker(config=cb_config),
+                health_check_interval_seconds=health_check_interval_seconds,
             )
             for idx, backend in enumerate(backends)
         ]
@@ -151,8 +244,16 @@ class MetricsCollector:
         else:
             overall_status = "unhealthy"
 
+        win_stats = self.rate_tracker.stats()
+        emergency_mode = (
+            overall_status != "healthy"
+            or int(win_stats["recent_rejected"]) >= 10
+            or int(win_stats["recent_errors"]) >= 10
+        )
+
         return {
             "status": overall_status,
+            "emergency_mode": emergency_mode,
             "uptime_seconds": round(max(0.0, time.monotonic() - self.started_at), 3),
             "strategy": self.strategy,
             "listen_host": format_host(self.listen_host, redact=self.redact_public_ips),
@@ -162,6 +263,8 @@ class MetricsCollector:
             "total_bytes_in": self.total_bytes_in,
             "total_bytes_out": self.total_bytes_out,
             "total_errors": self.total_errors,
+            "total_rejected": self.total_rejected,
+            "recent_window": win_stats,
             "healthy_backends": healthy_count,
             "total_backends": total_count,
             "backends": backend_dicts,
@@ -180,11 +283,22 @@ class MetricsCollector:
             "# HELP rproxy_total_errors Total upstream selection or relay errors.",
             "# TYPE rproxy_total_errors counter",
             f"rproxy_total_errors {snap['total_errors']}",
+            "# HELP rproxy_rejected_connections Total client connections rejected by ACL or connection caps.",
+            "# TYPE rproxy_rejected_connections counter",
+            f"rproxy_rejected_connections {snap['total_rejected']}",
             "# HELP rproxy_healthy_backends Number of currently healthy backends.",
             "# TYPE rproxy_healthy_backends gauge",
             f"rproxy_healthy_backends {snap['healthy_backends']}",
+            "# HELP rproxy_recent_errors_60s Connection or upstream errors within the trailing 60s window.",
+            "# TYPE rproxy_recent_errors_60s gauge",
+            f"rproxy_recent_errors_60s {snap['recent_window']['recent_errors']}",
+            "# HELP rproxy_recent_rejected_60s Connections rejected within the trailing 60s window.",
+            "# TYPE rproxy_recent_rejected_60s gauge",
+            f"rproxy_recent_rejected_60s {snap['recent_window']['recent_rejected']}",
             "# HELP rproxy_backend_healthy Upstream backend health state (1=healthy, 0=unhealthy).",
             "# TYPE rproxy_backend_healthy gauge",
+            "# HELP rproxy_backend_check_age_seconds Seconds since last health check or live connection (-1 if unchecked).",
+            "# TYPE rproxy_backend_check_age_seconds gauge",
             "# HELP rproxy_backend_bytes_in Total bytes sent to upstream backend.",
             "# TYPE rproxy_backend_bytes_in counter",
             "# HELP rproxy_backend_bytes_out Total bytes received from upstream backend.",
@@ -196,7 +310,9 @@ class MetricsCollector:
             lbl = str(b["id"]).replace("\\", "\\\\").replace('"', '\\"')
             tag = f'backend="{lbl}",index="{b["index"]}"'
             healthy_val = 1 if (b["healthy"] and b["circuit_state"] != "open") else 0
+            age_val = b.get("check_age_seconds")
             lines.append(f"rproxy_backend_healthy{{{tag}}} {healthy_val}")
+            lines.append(f"rproxy_backend_check_age_seconds{{{tag}}} {age_val if age_val is not None else -1}")
             lines.append(f"rproxy_backend_bytes_in{{{tag}}} {b['bytes_in']}")
             lines.append(f"rproxy_backend_bytes_out{{{tag}}} {b['bytes_out']}")
             p95 = (b.get("connect_latency_ms") or {}).get("p95_ms")

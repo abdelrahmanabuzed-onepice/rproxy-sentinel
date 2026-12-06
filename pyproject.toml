@@ -36,6 +36,9 @@ rproxy-sentinel = "rproxy_sentinel.cli:main"
 [tool.setuptools.packages.find]
 include = ["rproxy_sentinel*"]
 
+[tool.setuptools.package-data]
+"rproxy_sentinel" = ["templates/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"

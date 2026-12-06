@@ -1,5 +1,9 @@
 # rproxy-sentinel
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![AsyncIO TCP Proxy](https://img.shields.io/badge/Engine-AsyncIO_Proxy-0ea5e9)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 Zero-dependency, high-performance Python `asyncio` TCP Reverse Proxy & Load Balancer with active health checking, a 3-state Circuit Breaker, public IP redaction, and live JSON telemetry.
 
 ## Features
@@ -86,6 +90,16 @@ curl http://127.0.0.1:9100/metrics
 ```bash
 pytest -v
 ```
+
+## Author
+
+**Abdelrahman Abouzed**
+- GitHub Profile: [Abdelrahman Abouzed (`@abdelrahmanabuzed-onepice`)](https://github.com/abdelrahmanabuzed-onepice)
+- Engineering Portfolio: [rproxy-sentinel Overview](https://abdelrahmanabuzed-onepice.github.io/#rproxy-sentinel)
+- Related Tools: [NetSentinel Command](https://github.com/abdelrahmanabuzed-onepice/netsentinel-command) • [Network Protocol Auditor](https://github.com/abdelrahmanabuzed-onepice/network-protocol-auditor)
+- LinkedIn: [Abdelrahman Abouzed on LinkedIn](https://www.linkedin.com/in/abdelrahman-abouzed/)
+
+**بالعربية:** خادم وكيل عكسي وموازن أحمال **TCP** يعمل بـ **AsyncIO** بدون تبعيات خارجية، مع فحص الحالة الدائم وقاطع الدائرة الكهربائية وحجب العناوين العامة (`[REDACTED-IP]`).
 
 ## License
 

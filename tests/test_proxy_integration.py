@@ -705,3 +705,47 @@ def test_partial_start_failure_cleans_up_resources() -> None:
             await b0.stop()
 
     asyncio.run(run())
+
+
+def test_proxy_max_connections_rejects_excess_and_tracks_errors() -> None:
+    async def run() -> None:
+        backend = EchoServer(delay=0.25)
+        b_port = await backend.start()
+        cfg = ProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            metrics_host="127.0.0.1",
+            metrics_port=0,
+            max_connections=1,
+            health_check=HealthCheckConfig(enabled=False),
+            backends=[BackendConfig("127.0.0.1", b_port)],
+        )
+        proxy = AsyncTCPReverseProxy(cfg)
+        await proxy.start()
+        try:
+            r1, w1 = await asyncio.open_connection("127.0.0.1", proxy.listen_port)
+            w1.write(b"first")
+            await w1.drain()
+            await asyncio.sleep(0.05)
+
+            # Second simultaneous connection exceeds max_connections=1 and is closed promptly
+            r2, w2 = await asyncio.open_connection("127.0.0.1", proxy.listen_port)
+            eof_data = await asyncio.wait_for(r2.read(64), timeout=1.5)
+            assert eof_data == b""
+            w2.close()
+            try:
+                await w2.wait_closed()
+            except Exception:
+                pass
+
+            reply = await asyncio.wait_for(r1.read(64), timeout=2.0)
+            assert reply == b"first"
+            w1.close()
+            await w1.wait_closed()
+            assert proxy.metrics.total_errors >= 1
+        finally:
+            await proxy.stop()
+            await backend.stop()
+
+    asyncio.run(run())
+

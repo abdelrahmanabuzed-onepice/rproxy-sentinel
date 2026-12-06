@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Any, Dict, Optional, Set
 from urllib.parse import urlsplit
 
@@ -13,12 +14,27 @@ from .redaction import format_host, redact_text
 
 logger = logging.getLogger("rproxy_sentinel.telemetry")
 
+_DASHBOARD_CSP = (
+    "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+)
+_DASHBOARD_PATH = Path(__file__).with_name("templates") / "dashboard.html"
+
+
+def _load_dashboard_html() -> str:
+    if _DASHBOARD_PATH.is_file():
+        return _DASHBOARD_PATH.read_text(encoding="utf-8")
+    return "<!DOCTYPE html><html><body><h1>RProxy Sentinel Telemetry HUD</h1><p>Use /metrics for JSON.</p></body></html>"
+
+
 _HTTP_STATUS_REASONS = {
     200: "OK",
+    204: "No Content",
     400: "Bad Request",
     404: "Not Found",
     405: "Method Not Allowed",
     500: "Internal Server Error",
+    503: "Service Unavailable",
 }
 
 
@@ -134,6 +150,21 @@ class TelemetryServer:
                     "uptime_seconds": snap["uptime_seconds"],
                 }
                 await self._send_json(writer, 200, payload, head_only=head_only)
+            elif path == "/readyz":
+                snap = self._metrics.snapshot()
+                is_ready = int(snap["healthy_backends"]) > 0
+                payload = {
+                    "ready": is_ready,
+                    "status": snap["status"],
+                    "healthy_backends": snap["healthy_backends"],
+                    "total_backends": snap["total_backends"],
+                }
+                await self._send_json(
+                    writer,
+                    200 if is_ready else 503,
+                    payload,
+                    head_only=head_only,
+                )
             elif path in ("/prometheus", "/metrics/prom"):
                 prom_text = self._metrics.to_prometheus()
                 await self._send_text(
@@ -146,6 +177,23 @@ class TelemetryServer:
             elif path in ("/metrics", "/status", "/"):
                 snap = self._metrics.snapshot()
                 await self._send_json(writer, 200, snap, head_only=head_only)
+            elif path in ("/dashboard", "/ui"):
+                await self._send_text(
+                    writer,
+                    200,
+                    _load_dashboard_html(),
+                    content_type="text/html; charset=utf-8",
+                    head_only=head_only,
+                    csp=_DASHBOARD_CSP,
+                )
+            elif path == "/favicon.ico":
+                await self._send_text(
+                    writer,
+                    204,
+                    "",
+                    content_type="image/x-icon",
+                    head_only=True,
+                )
             else:
                 safe_path = redact_text(path, redact=self._metrics.redact_public_ips)
                 await self._send_json(
@@ -160,8 +208,8 @@ class TelemetryServer:
             logger.exception("Telemetry handler error: %s", exc)
             try:
                 await self._send_json(writer, 500, {"error": "Internal server error"})
-            except Exception:
-                pass
+            except Exception as send_exc:
+                logger.debug("Telemetry 500 response send skipped: %s", send_exc)
         finally:
             await self._close_writer(writer)
 
@@ -188,6 +236,7 @@ class TelemetryServer:
         *,
         content_type: str,
         head_only: bool = False,
+        csp: str = "default-src 'none'; frame-ancestors 'none'",
     ) -> None:
         body = text.encode("utf-8")
         reason = _HTTP_STATUS_REASONS.get(status_code, "OK")
@@ -195,6 +244,12 @@ class TelemetryServer:
             f"HTTP/1.1 {status_code} {reason}\r\n"
             f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(body)}\r\n"
+            f"Cache-Control: no-store\r\n"
+            f"Content-Security-Policy: {csp}\r\n"
+            f"Cross-Origin-Opener-Policy: same-origin\r\n"
+            f"X-Content-Type-Options: nosniff\r\n"
+            f"X-Frame-Options: DENY\r\n"
+            f"Referrer-Policy: no-referrer\r\n"
             f"Connection: close\r\n"
             f"\r\n"
         ).encode("ascii")

@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import ipaddress
 import json
 import logging
+import re
+import select
 import signal
+import socket
 import sys
+import time
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import (
     BackendConfig,
@@ -22,7 +29,7 @@ from .config import (
     parse_backend_spec,
 )
 from .proxy import AsyncTCPReverseProxy
-from .redaction import RedactingFormatter, redact_text
+from .redaction import RedactingFormatter, format_host, redact_text
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -115,6 +122,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="http://127.0.0.1:9100/metrics",
         help="Telemetry URL used by --status (default: http://127.0.0.1:9100/metrics).",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate configuration without starting the proxy server and print a redacted JSON summary.",
+    )
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="Perform TCP connect pre-flight probes against all configured backends (implies --check).",
+    )
     return parser
 
 
@@ -191,13 +208,206 @@ def configure_logging(level: str, redact_public_ips: bool) -> None:
     root.propagate = False
 
 
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+})
+_BLOCKED_TELEMETRY_V4_NETS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("0.0.0.0/8"),
+)
+_BLOCKED_TELEMETRY_V6_NETS = (
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+
+
+def _is_blocked_telemetry_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if an IP belongs to cloud metadata, link-local, multicast, or unspecified space."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if ip_obj.is_loopback:
+        return False
+    if ip_obj.is_multicast or ip_obj.is_unspecified or ip_obj.is_link_local:
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return any(ip_obj in net for net in _BLOCKED_TELEMETRY_V4_NETS)
+    return any(ip_obj in net for net in _BLOCKED_TELEMETRY_V6_NETS)
+
+
+def _validate_metrics_url(url: str) -> str:
+    """Validate telemetry URL against unsafe schemes, CRLF injection, userinfo, and metadata SSRF."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("Telemetry URL cannot be empty.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned) or re.search(r"%(?:0[da]|00)", cleaned, re.IGNORECASE):
+        raise ValueError("Control characters are not allowed in telemetry URL.")
+
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"Unsupported telemetry URL scheme: {parsed.scheme or 'none'}")
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials in telemetry URL are not allowed.")
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("Telemetry URL must include a valid host.")
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
+        raise ValueError("Access to cloud metadata endpoints is blocked.")
+
+    try:
+        ip_literal = ipaddress.ip_address(host.split("%", 1)[0])
+        if _is_blocked_telemetry_ip(ip_literal):
+            raise ValueError("Blocked non-routable/metadata IP target for telemetry URL.")
+        return cleaned
+    except ValueError as exc:
+        if "Blocked " in str(exc):
+            raise
+
+    if host != "localhost":
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            infos = []
+        for info in infos:
+            addr_str = str(info[4][0]).split("%", 1)[0]
+            try:
+                resolved = ipaddress.ip_address(addr_str)
+            except ValueError:
+                continue
+            if _is_blocked_telemetry_ip(resolved):
+                raise ValueError("Resolved telemetry host points to a blocked metadata/link-local address.")
+
+    return cleaned
+
+
+class _SafeMetricsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate HTTP redirect destinations before following to prevent metadata/scheme SSRF."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        _validate_metrics_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_status(url: str, timeout: float = 3.0, redact_public_ips: bool = True) -> str:
-    req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-    parsed = json.loads(raw)
-    rendered = json.dumps(parsed, indent=2)
+    safe_url = _validate_metrics_url(url)
+    req = urllib.request.Request(safe_url, method="GET")
+    opener = urllib.request.build_opener(_SafeMetricsRedirectHandler)
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(raw)
+        rendered = json.dumps(parsed, indent=2)
+    except json.JSONDecodeError:
+        rendered = raw.rstrip("\n")
     return redact_text(rendered, redact=redact_public_ips)
+
+
+def _is_port_available(host: str, port: int) -> bool:
+    """Check whether TCP host:port can be bound locally right now without leaving a socket open."""
+    if port <= 0:
+        return True
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+
+
+def _probe_backend_tcp(backend: BackendConfig, timeout: float, redact_public_ips: bool) -> Dict[str, Any]:
+    """Probe an upstream backend via TCP connect and passively sniff any greeting banner."""
+    safe_host = format_host(backend.host, redact=redact_public_ips)
+    safe_label = redact_text(backend.label, redact=redact_public_ips)
+    started = time.perf_counter()
+    banner = ""
+    try:
+        with socket.create_connection((backend.host, backend.port), timeout=timeout) as sock:
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            ready, _, _ = select.select([sock], [], [], min(0.15, timeout))
+            if ready:
+                try:
+                    raw_banner = sock.recv(256)
+                    banner = redact_text(
+                        raw_banner.decode("utf-8", errors="replace").strip(),
+                        redact=redact_public_ips,
+                    )[:120]
+                except OSError:
+                    banner = ""
+        return {
+            "label": safe_label,
+            "host": safe_host,
+            "port": backend.port,
+            "reachable": True,
+            "latency_ms": latency_ms,
+            "banner": banner,
+        }
+    except OSError as exc:
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return {
+            "label": safe_label,
+            "host": safe_host,
+            "port": backend.port,
+            "reachable": False,
+            "latency_ms": latency_ms,
+            "error": redact_text(str(exc), redact=redact_public_ips),
+        }
+
+
+def run_preflight_check(config: ProxyConfig, probe: bool = False) -> Tuple[Dict[str, Any], bool]:
+    """Validate ProxyConfig and optionally TCP-probe all backends concurrently, returning (report, ok)."""
+    redact = config.redact_public_ips
+    backend_reports: List[Dict[str, Any]] = []
+    all_reachable = True
+
+    if probe:
+        worker_count = max(1, min(len(config.backends), 16))
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            backend_reports = list(
+                pool.map(
+                    lambda b: _probe_backend_tcp(b, timeout=config.connect_timeout, redact_public_ips=redact),
+                    config.backends,
+                )
+            )
+        all_reachable = all(bool(entry.get("reachable")) for entry in backend_reports)
+    else:
+        for backend in config.backends:
+            backend_reports.append(
+                {
+                    "label": redact_text(backend.label, redact=redact),
+                    "host": format_host(backend.host, redact=redact),
+                    "port": backend.port,
+                }
+            )
+
+    report: Dict[str, Any] = {
+        "valid": True,
+        "listen": f"{format_host(config.listen_host, redact=redact)}:{config.listen_port}",
+        "metrics": (
+            f"{format_host(config.metrics_host, redact=redact)}:{config.metrics_port}"
+            if config.metrics_port is not None
+            else None
+        ),
+        "strategy": config.strategy,
+        "redact_public_ips": redact,
+        "probed": probe,
+        "all_backends_reachable": all_reachable if probe else None,
+        "listen_port_available": _is_port_available(config.listen_host, config.listen_port) if probe else None,
+        "metrics_port_available": (
+            _is_port_available(config.metrics_host, config.metrics_port)
+            if (probe and config.metrics_port is not None)
+            else None
+        ),
+        "backends": backend_reports,
+    }
+    return report, (all_reachable if probe else True)
 
 
 async def _run_proxy_until_stopped(config: ProxyConfig) -> None:
@@ -271,6 +481,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         err = redact_text(str(exc), redact=redact)
         print(f"Configuration error: {err}", file=sys.stderr)
         return 2
+
+    if args.check or args.probe:
+        report, ok = run_preflight_check(config, probe=args.probe)
+        print(redact_text(json.dumps(report, indent=2, ensure_ascii=False), redact=config.redact_public_ips))
+        return 0 if ok else 1
 
     configure_logging(config.log_level, config.redact_public_ips)
 

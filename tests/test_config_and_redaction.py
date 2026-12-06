@@ -122,3 +122,107 @@ def test_redacting_log_formatter() -> None:
     assert "8.8.4.4" not in rendered
     assert REDACTED_IP in rendered
     assert "127.0.0.1" in rendered
+
+
+def test_secret_userinfo_and_testnet_ip_redaction() -> None:
+    assert is_public_ip("198.51.100.42") is True
+    assert is_public_ip("100.64.0.1") is True
+    assert is_public_ip("172.16.5.4") is False
+
+    msg = "socks5://alice:s3cr3t@198.51.100.42:1080 failed token=tok_xyz password=pw_abc"
+    cleaned = redact_text(msg, redact=True)
+    assert "alice:s3cr3t" not in cleaned
+    assert "198.51.100.42" not in cleaned
+    assert "tok_xyz" not in cleaned
+    assert "pw_abc" not in cleaned
+    assert REDACTED_IP in cleaned
+    assert "[REDACTED]" in cleaned
+
+
+def test_bearer_modern_api_tokens_win_paths_and_max_connections_validation() -> None:
+    sample = (
+        r"C:\Users\abdelrahman\rproxy.json & C:\Users\Public\ok.txt "
+        "Authorization: Bearer tokSecret999 "
+        "sk-ant-api03-abcdef1234567890 gsk_abcdef1234567890 AQ.Abcdef1234567890abcd "
+        "SG.Abcdef1234567890.xyz AIzaSyAbcdef123456789012345678 AKIAIOSFODNN7EXAMPLE"
+    )
+    cleaned = redact_text(sample, redact=True)
+    assert r"C:\Users\[REDACTED-USER]\rproxy.json" in cleaned
+    assert r"C:\Users\Public\ok.txt" in cleaned
+    assert "abdelrahman" not in cleaned
+    assert "tokSecret999" not in cleaned
+    for leaked in (
+        "sk-ant-api03-abcdef1234567890",
+        "gsk_abcdef1234567890",
+        "AQ.Abcdef1234567890abcd",
+        "SG.Abcdef1234567890.xyz",
+        "AIzaSyAbcdef123456789012345678",
+        "AKIAIOSFODNN7EXAMPLE",
+    ):
+        assert leaked not in cleaned
+
+    with pytest.raises(ValueError):
+        ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "max_connections": -1})
+    cfg = ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "max_connections": 64})
+    assert cfg.max_connections == 64
+
+
+def test_redaction_forward_slash_win_path_token_auth_and_cidr_config_validation() -> None:
+    sample = (
+        "cfg=C:/Users/abdelrahman/secrets.json public=C:/Users/Public/ok.txt "
+        "Authorization: Token tok_alpha9876 x-api-key: keySecret55"
+    )
+    once = redact_text(sample, redact=True)
+    twice = redact_text(once, redact=True)
+    assert once == twice
+    assert "C:/Users/[REDACTED-USER]/secrets.json" in once
+    assert "C:/Users/Public/ok.txt" in once
+    assert "abdelrahman" not in once
+    assert "tok_alpha9876" not in once
+    assert "keySecret55" not in once
+
+    with pytest.raises(ValueError):
+        ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "max_connections_per_ip": -2})
+    with pytest.raises(ValueError):
+        ProxyConfig.from_dict({"backends": ["127.0.0.1:9001"], "allowed_client_cidrs": ["not-a-cidr"]})
+
+    acl_cfg = ProxyConfig.from_dict({
+        "backends": ["127.0.0.1:9001"],
+        "max_connections_per_ip": 4,
+        "allowed_client_cidrs": ["127.0.0.1/32", "10.0.0.0/8"],
+    })
+    assert acl_cfg.max_connections_per_ip == 4
+    assert acl_cfg.allowed_client_cidrs == ("127.0.0.1/32", "10.0.0.0/8")
+
+
+def test_redaction_proxy_auth_quoted_kv_prose_and_all_users() -> None:
+    sample = (
+        'Proxy-Authorization: Basic dXNlcjpwYXNz '
+        'Authorization: rawtok444 '
+        '--password=flagSecret password="qSec!" "client_secret": "sec_12345" '
+        'x-goog-api-key: goog_9988 gho_testtoken1234 github_pat_1234567890abcd '
+        'Basic docs explain Token bucket limits '
+        r'C:\Users\All Users\Shared\cfg.ini and C:\Users\abdelrahman\Desktop\key.txt'
+    )
+    once = redact_text(sample, redact=True)
+    twice = redact_text(once, redact=True)
+    assert once == twice
+    assert "Proxy-Authorization: Basic [REDACTED]" in once
+    assert "dXNlcjpwYXNz" not in once
+    assert "Authorization: [REDACTED]" in once
+    assert "rawtok444" not in once
+    assert "flagSecret" not in once
+    assert 'password="[REDACTED]"' in once
+    assert "qSec!" not in once
+    assert '"client_secret": "[REDACTED]"' in once
+    assert "sec_12345" not in once
+    assert "goog_9988" not in once
+    assert "gho_testtoken1234" not in once
+    assert "github_pat_1234567890abcd" not in once
+    assert "Basic docs explain Token bucket limits" in once
+    assert r"C:\Users\All Users\Shared\cfg.ini" in once
+    assert r"C:\Users\[REDACTED-USER]\Desktop\key.txt" in once
+    assert "abdelrahman" not in once
+
+
+

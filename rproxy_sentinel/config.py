@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 VALID_STRATEGIES = ("round_robin", "least_connections")
 VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
@@ -116,6 +117,9 @@ class ProxyConfig:
     idle_timeout: float = 60.0
     shutdown_drain_timeout: float = 5.0
     buffer_size: int = 65536
+    max_connections: int = 0
+    max_connections_per_ip: int = 0
+    allowed_client_cidrs: Tuple[str, ...] = ()
     redact_public_ips: bool = True
     log_level: str = "INFO"
     circuit_breaker: CircuitBreakerConfig = field(default_factory=CircuitBreakerConfig)
@@ -147,6 +151,26 @@ class ProxyConfig:
             raise ValueError("shutdown_drain_timeout must be finite and >= 0")
         if self.buffer_size < 1024:
             raise ValueError("buffer_size must be >= 1024")
+        if isinstance(self.max_connections, bool) or not isinstance(self.max_connections, int) or self.max_connections < 0:
+            raise ValueError(f"max_connections must be >= 0 (0 = unlimited), got {self.max_connections!r}")
+        if (
+            isinstance(self.max_connections_per_ip, bool)
+            or not isinstance(self.max_connections_per_ip, int)
+            or self.max_connections_per_ip < 0
+        ):
+            raise ValueError(
+                f"max_connections_per_ip must be >= 0 (0 = unlimited), got {self.max_connections_per_ip!r}"
+            )
+        normalized_cidrs: List[str] = []
+        for raw_cidr in self.allowed_client_cidrs:
+            if not isinstance(raw_cidr, str) or not raw_cidr.strip():
+                raise ValueError(f"allowed_client_cidrs entries must be non-empty strings, got {raw_cidr!r}")
+            try:
+                net = ipaddress.ip_network(raw_cidr.strip(), strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid CIDR in allowed_client_cidrs: {raw_cidr!r}") from exc
+            normalized_cidrs.append(str(net))
+        self.allowed_client_cidrs = tuple(normalized_cidrs)
         self.log_level = self.log_level.upper()
         if self.log_level not in VALID_LOG_LEVELS:
             raise ValueError(f"log_level must be one of {VALID_LOG_LEVELS}, got {self.log_level!r}")
@@ -207,6 +231,17 @@ class ProxyConfig:
         metrics_port_raw = raw.get("metrics_port", 9100)
         metrics_port = None if metrics_port_raw is None else _require_int(metrics_port_raw, "metrics_port")
 
+        cidrs_raw = raw.get("allowed_client_cidrs", ())
+        if cidrs_raw is None:
+            cidrs_tuple: Tuple[str, ...] = ()
+        elif isinstance(cidrs_raw, (list, tuple)):
+            cidrs_tuple = tuple(
+                _require_str(entry, f"allowed_client_cidrs[{idx}]")
+                for idx, entry in enumerate(cidrs_raw)
+            )
+        else:
+            raise ValueError("'allowed_client_cidrs' must be a list of CIDR strings")
+
         return cls(
             backends=backends,
             listen_host=_require_str(raw.get("listen_host", "127.0.0.1"), "listen_host"),
@@ -218,6 +253,9 @@ class ProxyConfig:
             idle_timeout=_require_float(raw.get("idle_timeout", 60.0), "idle_timeout"),
             shutdown_drain_timeout=_require_float(raw.get("shutdown_drain_timeout", 5.0), "shutdown_drain_timeout"),
             buffer_size=_require_int(raw.get("buffer_size", 65536), "buffer_size"),
+            max_connections=_require_int(raw.get("max_connections", 0), "max_connections"),
+            max_connections_per_ip=_require_int(raw.get("max_connections_per_ip", 0), "max_connections_per_ip"),
+            allowed_client_cidrs=cidrs_tuple,
             redact_public_ips=_require_bool(raw.get("redact_public_ips", True), "redact_public_ips"),
             log_level=_require_str(raw.get("log_level", "INFO"), "log_level"),
             circuit_breaker=cb_cfg,

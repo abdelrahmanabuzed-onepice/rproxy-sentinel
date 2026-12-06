@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RProxy Sentinel · Obsidian Telemetry HUD</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #0f172a;
+      --surface-elevated: #1e293b;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --accent: #38bdf8;
+      --radius-lg: 12px;
+      --radius-md: 8px;
+      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      line-height: 1.5;
+    }
+    .shell {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 20px 16px 40px;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+      padding: 16px 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+    }
+    .brand { display: flex; flex-direction: column; gap: 2px; }
+    .brand h1 { margin: 0; font-size: 1.15rem; font-weight: 700; letter-spacing: -0.01em; }
+    .sub { color: var(--muted); font-size: 0.85rem; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .btn {
+      background: var(--surface-elevated);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 8px 14px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      min-height: 36px;
+      transition: background-color 140ms ease, border-color 140ms ease;
+    }
+    .btn:hover { background: #26354d; border-color: rgba(56, 189, 248, 0.45); }
+    .btn:focus-visible, select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: var(--radius-md);
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      font-variant-numeric: tabular-nums;
+      border: 1px solid transparent;
+    }
+    .pill.ok { background: rgba(16, 185, 129, 0.14); color: #34d399; border-color: rgba(16, 185, 129, 0.32); }
+    .pill.warn { background: rgba(245, 158, 11, 0.14); color: #fbbf24; border-color: rgba(245, 158, 11, 0.34); }
+    .pill.err { background: rgba(239, 68, 68, 0.14); color: #f87171; border-color: rgba(239, 68, 68, 0.36); }
+    .pill.neutral { background: rgba(148, 163, 184, 0.12); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.24); }
+    .banner {
+      display: none;
+      margin-bottom: 16px;
+      padding: 12px 16px;
+      border-radius: var(--radius-lg);
+      border: 1px solid rgba(239, 68, 68, 0.42);
+      background: rgba(239, 68, 68, 0.10);
+      color: #fecaca;
+      font-size: 0.9rem;
+      font-weight: 500;
+    }
+    .banner.visible { display: block; }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 14px 16px;
+    }
+    .kpi-label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-value {
+      margin-top: 6px;
+      font-size: 1.45rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.01em;
+    }
+    .kpi-meta { margin-top: 4px; font-size: 0.78rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .card-head h2 { margin: 0; font-size: 1rem; font-weight: 600; }
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 680px;
+      font-size: 0.86rem;
+    }
+    th, td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    th {
+      background: var(--surface-elevated);
+      color: var(--muted);
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    tr:last-child td { border-bottom: none; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      color: #cbd5e1;
+      background: rgba(148, 163, 184, 0.10);
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+    @media (max-width: 640px) {
+      .shell { padding: 12px 10px 28px; }
+      .topbar { padding: 14px; }
+      .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>RProxy Sentinel · Telemetry HUD</h1>
+        <div id="listenMeta" class="sub">Loading live proxy state...</div>
+      </div>
+      <div class="controls">
+        <span id="statusPill" class="pill neutral">CONNECTING</span>
+        <button id="refreshBtn" class="btn" type="button">Refresh Now</button>
+      </div>
+    </header>
+
+    <section id="emergencyBanner" class="banner" role="alert" aria-live="polite"></section>
+
+    <section class="kpi-grid" aria-label="Proxy overview metrics">
+      <article class="kpi">
+        <div class="kpi-label">Active / Total Conn</div>
+        <div id="kpiConn" class="kpi-value">0 / 0</div>
+        <div id="kpiUptime" class="kpi-meta">Uptime: 0.0s</div>
+      </article>
+      <article class="kpi">
+        <div class="kpi-label">Healthy Backends</div>
+        <div id="kpiHealthy" class="kpi-value">0 / 0</div>
+        <div id="kpiStrategy" class="kpi-meta">Strategy: -</div>
+      </article>
+      <article class="kpi">
+        <div class="kpi-label">60s Reject / Error Rate</div>
+        <div id="kpiRates" class="kpi-value">0 / 0</div>
+        <div id="kpiRatePerSec" class="kpi-meta">0.00/s reject · 0.00/s err</div>
+      </article>
+      <article class="kpi">
+        <div class="kpi-label">Traffic Volume</div>
+        <div id="kpiBytes" class="kpi-value">0 B</div>
+        <div id="kpiTotals" class="kpi-meta">Total err: 0 · rejected: 0</div>
+      </article>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Upstream Backend Pool &amp; Freshness</h2>
+        <span id="lastRefresh" class="sub" style="font-variant-numeric: tabular-nums;">-</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Backend</th>
+              <th>Health / Freshness</th>
+              <th>Circuit</th>
+              <th>Active / Total</th>
+              <th>p50 / p95 (ms)</th>
+              <th>Errors</th>
+              <th>Last Error</th>
+            </tr>
+          </thead>
+          <tbody id="backendsBody">
+            <tr><td colspan="7" style="color:var(--muted);">Waiting for metrics...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    function esc(val) {
+      return String(val ?? "").replace(/[&<>"']/g, function (c) {
+        return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c];
+      });
+    }
+
+    function fmtBytes(n) {
+      const v = Number(n || 0);
+      if (v < 1024) return v + " B";
+      if (v < 1048576) return (v / 1024).toFixed(1) + " KB";
+      return (v / 1048576).toFixed(2) + " MB";
+    }
+
+    function pillClass(state, isBad) {
+      if (isBad) return "err";
+      if (state === "healthy" || state === "closed" || state === "fresh") return "ok";
+      if (state === "degraded" || state === "half_open" || state === "stale") return "warn";
+      return "err";
+    }
+
+    function renderSnapshot(data) {
+      const pill = document.getElementById("statusPill");
+      pill.textContent = String(data.status || "unknown").toUpperCase();
+      pill.className = "pill " + pillClass(data.status, false);
+
+      document.getElementById("listenMeta").textContent =
+        "Listen " + data.listen_host + ":" + data.listen_port + " · Strategy: " + data.strategy;
+
+      const win = data.recent_window || {};
+      const banner = document.getElementById("emergencyBanner");
+      if (data.emergency_mode) {
+        banner.className = "banner visible";
+        banner.textContent =
+          "Emergency / Degraded Watch: status=" + data.status +
+          ", trailing 60s rejections=" + (win.recent_rejected ?? 0) +
+          ", errors=" + (win.recent_errors ?? 0) + ".";
+      } else {
+        banner.className = "banner";
+        banner.textContent = "";
+      }
+
+      document.getElementById("kpiConn").textContent =
+        (data.active_connections ?? 0) + " / " + (data.total_connections ?? 0);
+      document.getElementById("kpiUptime").textContent =
+        "Uptime: " + Number(data.uptime_seconds || 0).toFixed(1) + "s";
+
+      document.getElementById("kpiHealthy").textContent =
+        (data.healthy_backends ?? 0) + " / " + (data.total_backends ?? 0);
+      document.getElementById("kpiStrategy").textContent = "Strategy: " + (data.strategy || "-");
+
+      document.getElementById("kpiRates").textContent =
+        (win.recent_rejected ?? 0) + " / " + (win.recent_errors ?? 0);
+      document.getElementById("kpiRatePerSec").textContent =
+        Number(win.rejections_per_sec || 0).toFixed(2) + "/s reject · " +
+        Number(win.errors_per_sec || 0).toFixed(2) + "/s err";
+
+      document.getElementById("kpiBytes").textContent =
+        fmtBytes((data.total_bytes_in || 0) + (data.total_bytes_out || 0));
+      document.getElementById("kpiTotals").textContent =
+        "Total err: " + (data.total_errors ?? 0) + " · rejected: " + (data.total_rejected ?? 0);
+
+      const rows = (data.backends || []).map(function (b) {
+        const lat = b.connect_latency_ms || {};
+        const age = b.check_age_seconds === null || b.check_age_seconds === undefined
+          ? "unchecked"
+          : Number(b.check_age_seconds).toFixed(1) + "s ago";
+        const healthState = b.healthy ? (b.stale ? "stale" : "fresh") : "unhealthy";
+        const healthText = b.healthy ? (b.stale ? "HEALTHY (STALE)" : "HEALTHY") : "UNHEALTHY";
+        return (
+          "<tr>" +
+          "<td><strong>" + esc(b.id) + "</strong><div class='sub'><code>" + esc(b.host) + ":" + esc(b.port) + "</code></div></td>" +
+          "<td><span class='pill " + pillClass(healthState, !b.healthy) + "'>" + esc(healthText) + "</span> <span class='sub'>" + esc(age) + "</span></td>" +
+          "<td><span class='pill " + pillClass(b.circuit_state, b.circuit_state === "open") + "'>" + esc(b.circuit_state) + "</span></td>" +
+          "<td>" + esc(b.active_connections) + " / " + esc(b.total_connections) + "</td>" +
+          "<td>" + (lat.p50_ms ?? "-") + " / " + (lat.p95_ms ?? "-") + "</td>" +
+          "<td>" + esc(b.total_failures) + " (seq " + esc(b.consecutive_failures) + ")</td>" +
+          "<td style='max-width:220px;overflow:hidden;text-overflow:ellipsis;color:var(--muted);'>" + esc(b.last_error || "-") + "</td>" +
+          "</tr>"
+        );
+      });
+      document.getElementById("backendsBody").innerHTML = rows.length
+        ? rows.join("")
+        : "<tr><td colspan='7'>No backends configured.</td></tr>";
+      document.getElementById("lastRefresh").textContent = "Updated: " + new Date().toLocaleTimeString();
+    }
+
+    async function refreshMetrics() {
+      try {
+        const res = await fetch("/metrics", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        renderSnapshot(data);
+      } catch (_) {}
+    }
+
+    document.getElementById("refreshBtn").addEventListener("click", refreshMetrics);
+    refreshMetrics();
+    setInterval(refreshMetrics, 3000);
+  </script>
+</body>
+</html>

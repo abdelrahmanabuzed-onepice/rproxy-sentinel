@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
-from typing import List, Optional, Set
+import time
+from typing import Dict, List, Optional, Set, Tuple
 
 from .balancer import LoadBalancer
 from .config import ProxyConfig
@@ -28,6 +30,9 @@ class AsyncTCPReverseProxy:
             listen_host=config.listen_host,
             listen_port=config.listen_port,
             redact_public_ips=config.redact_public_ips,
+            health_check_interval_seconds=(
+                config.health_check.interval_seconds if config.health_check.enabled else None
+            ),
         )
         self.balancer = LoadBalancer(self.metrics.backends, strategy=config.strategy)
         self.health_checker = HealthChecker(
@@ -46,6 +51,10 @@ class AsyncTCPReverseProxy:
         )
         self._server: Optional[asyncio.AbstractServer] = None
         self._active_tasks: Set[asyncio.Task[None]] = set()
+        self._active_per_ip: Dict[str, int] = {}
+        self._allowed_networks: Tuple[ipaddress._BaseNetwork, ...] = tuple(
+            ipaddress.ip_network(cidr, strict=False) for cidr in config.allowed_client_cidrs
+        )
         self._running = False
 
     @property
@@ -139,13 +148,71 @@ class AsyncTCPReverseProxy:
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
         await self.stop()
 
+    @staticmethod
+    def _extract_peer_ip(client_writer: asyncio.StreamWriter) -> str:
+        peer = client_writer.get_extra_info("peername")
+        raw_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
+        if not raw_ip:
+            return ""
+        candidate = raw_ip.strip("[]").split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(candidate)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                return str(addr.ipv4_mapped)
+            return str(addr)
+        except ValueError:
+            return candidate
+
+    def _is_client_ip_allowed(self, peer_ip: str) -> bool:
+        if not self._allowed_networks:
+            return True
+        if not peer_ip:
+            return False
+        try:
+            addr = ipaddress.ip_address(peer_ip)
+        except ValueError:
+            return False
+        return any(addr in net for net in self._allowed_networks)
+
     def _on_client_connected(
         self,
         client_reader: asyncio.StreamReader,
         client_writer: asyncio.StreamWriter,
     ) -> None:
+        peer_ip = self._extract_peer_ip(client_writer)
+        safe_peer = format_host(peer_ip, redact=self.config.redact_public_ips) if peer_ip else "unknown"
+
+        if not self._is_client_ip_allowed(peer_ip):
+            self.metrics.record_rejected(count_as_error=False)
+            logger.warning("Connection rejected by allowed_client_cidrs policy from %s", safe_peer)
+            client_writer.close()
+            return
+
+        if self.config.max_connections > 0 and len(self._active_tasks) >= self.config.max_connections:
+            self.metrics.record_rejected(count_as_error=True)
+            logger.warning(
+                "Connection rejected: active connections (%d) reached max_connections=%d",
+                len(self._active_tasks),
+                self.config.max_connections,
+            )
+            client_writer.close()
+            return
+
+        if self.config.max_connections_per_ip > 0 and peer_ip:
+            per_ip_count = self._active_per_ip.get(peer_ip, 0)
+            if per_ip_count >= self.config.max_connections_per_ip:
+                self.metrics.record_rejected(count_as_error=True)
+                logger.warning(
+                    "Connection rejected: peer %s reached max_connections_per_ip=%d",
+                    safe_peer,
+                    self.config.max_connections_per_ip,
+                )
+                client_writer.close()
+                return
+            self._active_per_ip[peer_ip] = per_ip_count + 1
+
         task = asyncio.create_task(
-            self._handle_client(client_reader, client_writer),
+            self._handle_client(client_reader, client_writer, peer_ip=peer_ip),
             name="rproxy-client-conn",
         )
         self._active_tasks.add(task)
@@ -155,6 +222,7 @@ class AsyncTCPReverseProxy:
         self,
         client_reader: asyncio.StreamReader,
         client_writer: asyncio.StreamWriter,
+        peer_ip: str = "",
     ) -> None:
         self.metrics.active_connections += 1
         self.metrics.total_connections += 1
@@ -180,6 +248,7 @@ class AsyncTCPReverseProxy:
                         timeout=self.config.connect_timeout,
                     )
                     backend.record_connect_latency((asyncio.get_running_loop().time() - conn_t0) * 1000.0)
+                    backend.last_success_monotonic = time.monotonic()
                     backend.circuit_breaker.record_success(acquired_state)
                     selected_backend = backend
                     break
@@ -205,20 +274,25 @@ class AsyncTCPReverseProxy:
                     )
 
             if selected_backend is None or backend_reader is None or backend_writer is None:
-                self.metrics.total_errors += 1
+                self.metrics.record_error()
                 logger.error("No healthy upstream backend available; closing client connection")
                 return
 
             selected_backend.active_connections += 1
             selected_backend.total_connections += 1
+            bytes_out_before = selected_backend.bytes_out
             try:
-                await self._relay_streams(
+                relay_failed = await self._relay_streams(
                     client_reader=client_reader,
                     client_writer=client_writer,
                     backend_reader=backend_reader,
                     backend_writer=backend_writer,
                     backend=selected_backend,
                 )
+                if relay_failed and selected_backend.bytes_out == bytes_out_before:
+                    selected_backend.total_failures += 1
+                    selected_backend.last_error = "Upstream reset before payload transfer"
+                    selected_backend.circuit_breaker.record_failure(None)
             finally:
                 selected_backend.active_connections -= 1
                 await self._close_writer(backend_writer)
@@ -233,6 +307,12 @@ class AsyncTCPReverseProxy:
             )
         finally:
             self.metrics.active_connections -= 1
+            if peer_ip and peer_ip in self._active_per_ip:
+                remaining = self._active_per_ip[peer_ip] - 1
+                if remaining <= 0:
+                    del self._active_per_ip[peer_ip]
+                else:
+                    self._active_per_ip[peer_ip] = remaining
             await self._close_writer(client_writer)
 
     async def _relay_streams(
@@ -242,9 +322,10 @@ class AsyncTCPReverseProxy:
         backend_reader: asyncio.StreamReader,
         backend_writer: asyncio.StreamWriter,
         backend: BackendState,
-    ) -> None:
+    ) -> bool:
         loop = asyncio.get_running_loop()
         last_activity = [loop.time()]
+        relay_error = False
 
         c2b = asyncio.create_task(
             self._pipe(
@@ -284,7 +365,7 @@ class AsyncTCPReverseProxy:
                 if isinstance(first_exc, asyncio.CancelledError):
                     raise first_exc
                 self.metrics.total_errors += 1
-                return
+                return True
 
             if pending:
                 results = await asyncio.gather(*pending, return_exceptions=True)
@@ -293,12 +374,14 @@ class AsyncTCPReverseProxy:
                         raise res
                     if isinstance(res, Exception):
                         self.metrics.total_errors += 1
+                        relay_error = True
         except asyncio.CancelledError:
             for task in (c2b, b2c):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(c2b, b2c, return_exceptions=True)
             raise
+        return relay_error
 
     async def _pipe(
         self,

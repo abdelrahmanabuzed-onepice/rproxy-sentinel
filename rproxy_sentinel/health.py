@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import random
 import time
 from typing import Optional, Sequence
 
@@ -26,7 +28,7 @@ class HealthChecker:
         self._backends = list(backends)
         self._config = config
         self._redact_public_ips = redact_public_ips
-        self._stop_event = asyncio.Event()
+        self._stop_event: Optional[asyncio.Event] = None
         self._task: Optional[asyncio.Task[None]] = None
 
     def start(self) -> None:
@@ -34,11 +36,12 @@ class HealthChecker:
             return
         if self._task is not None and not self._task.done():
             return
-        self._stop_event.clear()
+        self._stop_event = asyncio.Event()
         self._task = asyncio.create_task(self._run_loop(), name="rproxy-health-checker")
 
     async def stop(self) -> None:
-        self._stop_event.set()
+        if self._stop_event is not None:
+            self._stop_event.set()
         if self._task is not None:
             self._task.cancel()
             try:
@@ -57,27 +60,35 @@ class HealthChecker:
     async def _probe_backend(self, backend: BackendState) -> None:
         host_label = format_host(backend.host, redact=self._redact_public_ips)
         writer: Optional[asyncio.StreamWriter] = None
+        started = time.perf_counter()
         try:
             _, writer = await asyncio.wait_for(
                 asyncio.open_connection(backend.host, backend.port),
                 timeout=self._config.timeout_seconds,
             )
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            now_mono = time.monotonic()
+            backend.record_connect_latency(elapsed_ms)
             backend.last_checked_at = time.time()
+            backend.last_checked_monotonic = now_mono
+            backend.last_success_monotonic = now_mono
             backend.consecutive_health_failures = 0
             backend.consecutive_health_successes += 1
 
             if not backend.healthy and backend.consecutive_health_successes >= self._config.healthy_threshold:
                 backend.healthy = True
                 logger.info(
-                    "Backend %s (%s:%d) recovered and marked healthy",
+                    "Backend %s (%s:%d) recovered and marked healthy (%.2f ms)",
                     backend.display_label(self._redact_public_ips),
                     host_label,
                     backend.port,
+                    elapsed_ms,
                 )
         except asyncio.CancelledError:
             raise
         except (OSError, asyncio.TimeoutError) as exc:
             backend.last_checked_at = time.time()
+            backend.last_checked_monotonic = time.monotonic()
             backend.consecutive_health_successes = 0
             backend.consecutive_health_failures += 1
             err_msg = redact_text(str(exc) or exc.__class__.__name__, redact=self._redact_public_ips)
@@ -98,17 +109,43 @@ class HealthChecker:
                 writer.close()
                 try:
                     await writer.wait_closed()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    logger.debug("Health probe writer close ignored: %s", close_exc)
+
+    def _jittered_interval(self) -> float:
+        """Apply bounded deterministic-seeded jitter when interval >= 0.5s to prevent thundering herds."""
+        base = float(self._config.interval_seconds)
+        if base < 0.5:
+            return base
+        return max(0.25, base * (0.9 + 0.2 * random.random()))
+
+    def _startup_stagger_offset(self) -> float:
+        """Compute small deterministic startup delay derived from backend identities."""
+        base = float(self._config.interval_seconds)
+        if base < 0.5 or not self._backends:
+            return 0.0
+        identity = "|".join(f"{b.host}:{b.port}" for b in self._backends).encode("utf-8")
+        digest = hashlib.sha256(identity).digest()
+        ratio = int.from_bytes(digest[:2], "big") / 65535.0
+        return round(min(1.5, base * 0.25) * ratio, 3)
 
     async def _run_loop(self) -> None:
+        if self._stop_event is None:
+            self._stop_event = asyncio.Event()
         try:
+            stagger = self._startup_stagger_offset()
+            if stagger > 0:
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=stagger)
+                    return
+                except asyncio.TimeoutError:
+                    pass
             while not self._stop_event.is_set():
                 await self.probe_once()
                 try:
                     await asyncio.wait_for(
                         self._stop_event.wait(),
-                        timeout=self._config.interval_seconds,
+                        timeout=self._jittered_interval(),
                     )
                 except asyncio.TimeoutError:
                     continue
