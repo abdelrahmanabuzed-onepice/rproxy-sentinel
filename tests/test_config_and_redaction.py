@@ -225,4 +225,25 @@ def test_redaction_proxy_auth_quoted_kv_prose_and_all_users() -> None:
     assert "abdelrahman" not in once
 
 
+def test_redaction_linux_home_refresh_token_and_12char_provider_keys() -> None:
+    sample = (
+        "linux=/home/abdelrahman/.config/proxy.json "
+        "refresh_token=rt_secret_val secret_key=skey_secret_val "
+        "sk-live-AbCdEf123456 gsk_AbCdEf123456 pplx-AbCdEf123456 AIzaAbCdEf1234567890"
+    )
+    once = redact_text(sample, redact=True)
+    assert once == redact_text(once, redact=True)
+    assert "/home/[REDACTED-USER]/.config/proxy.json" in once
+    for leaked in (
+        "abdelrahman",
+        "rt_secret_val",
+        "skey_secret_val",
+        "sk-live-AbCdEf123456",
+        "gsk_AbCdEf123456",
+        "pplx-AbCdEf123456",
+        "AIzaAbCdEf1234567890",
+    ):
+        assert leaked not in once
+
+
 

@@ -27,18 +27,21 @@ _BEARER_RE = re.compile(
     r"[A-Za-z0-9._\-~+/=]+"
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)((?:--|\b)(?:password|passwd|pwd|client_secret|access_token|auth_token|secret|token|auth|apikey|x-goog-api-key|x-api-key|api[_-]?key)[\"']?\s*[:=]\s*[\"']?)"
+    r"(?i)((?:--|\b)(?:password|passwd|pwd|client_secret|secret_key|access_token|refresh_token|auth_token|secret|token|auth|apikey|x-goog-api-key|x-api-key|api[_-]?key)[\"']?\s*[:=]\s*[\"']?)"
     r"(?!\[REDACTED\b)([^\s,;'\"]+)"
 )
 _API_TOKEN_RE = re.compile(
-    r"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{12,}|"
-    r"github_pat_[A-Za-z0-9_]{12,}|gsk_[A-Za-z0-9_-]{16,}|pplx-[A-Za-z0-9_-]{16,}|"
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|"
+    r"github_pat_[A-Za-z0-9_]{12,}|gsk_[A-Za-z0-9_-]{12,}|pplx-[A-Za-z0-9_-]{12,}|"
     r"nvapi-[A-Za-z0-9_-]{12,}|csk-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9]{12,}|"
     r"AQ\.[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9._-]{16,}|"
-    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b"
 )
 _WIN_USER_PATH_RE = re.compile(
     r"(?i)([A-Z]:[\\/]+Users[\\/]+)(?!(?:Public|All\s+Users|Default(?:\s+User)?|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"']+)"
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!\[REDACTED-USER\])([^/\s\\:*?\"<>|\r\n]+)"
 )
 
 _EXPLICIT_LOCAL_V4_NETS = (
@@ -91,6 +94,7 @@ def redact_text(text: str, redact: bool = True) -> str:
     result = _SECRET_KV_RE.sub(r"\1[REDACTED]", result)
     result = _API_TOKEN_RE.sub("[REDACTED]", result)
     result = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", result)
+    result = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", result)
     if not redact:
         return result
 

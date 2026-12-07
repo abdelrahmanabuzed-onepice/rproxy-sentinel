@@ -174,6 +174,15 @@ class AsyncTCPReverseProxy:
             return False
         return any(addr in net for net in self._allowed_networks)
 
+    def _release_peer_ip(self, peer_ip: str) -> None:
+        if not peer_ip or peer_ip not in self._active_per_ip:
+            return
+        remaining = self._active_per_ip[peer_ip] - 1
+        if remaining <= 0:
+            del self._active_per_ip[peer_ip]
+        else:
+            self._active_per_ip[peer_ip] = remaining
+
     def _on_client_connected(
         self,
         client_reader: asyncio.StreamReader,
@@ -198,6 +207,7 @@ class AsyncTCPReverseProxy:
             client_writer.close()
             return
 
+        counted_per_ip = False
         if self.config.max_connections_per_ip > 0 and peer_ip:
             per_ip_count = self._active_per_ip.get(peer_ip, 0)
             if per_ip_count >= self.config.max_connections_per_ip:
@@ -210,13 +220,20 @@ class AsyncTCPReverseProxy:
                 client_writer.close()
                 return
             self._active_per_ip[peer_ip] = per_ip_count + 1
+            counted_per_ip = True
 
         task = asyncio.create_task(
             self._handle_client(client_reader, client_writer, peer_ip=peer_ip),
             name="rproxy-client-conn",
         )
         self._active_tasks.add(task)
-        task.add_done_callback(self._active_tasks.discard)
+
+        def _cleanup_conn_task(finished: asyncio.Task[None]) -> None:
+            self._active_tasks.discard(finished)
+            if counted_per_ip:
+                self._release_peer_ip(peer_ip)
+
+        task.add_done_callback(_cleanup_conn_task)
 
     async def _handle_client(
         self,
@@ -224,14 +241,15 @@ class AsyncTCPReverseProxy:
         client_writer: asyncio.StreamWriter,
         peer_ip: str = "",
     ) -> None:
-        self.metrics.active_connections += 1
-        self.metrics.total_connections += 1
-
+        entered_active = False
         backend_reader: Optional[asyncio.StreamReader] = None
         backend_writer: Optional[asyncio.StreamWriter] = None
         selected_backend: Optional[BackendState] = None
 
         try:
+            self.metrics.active_connections += 1
+            self.metrics.total_connections += 1
+            entered_active = True
             excluded: Set[int] = set()
             total_backends = len(self.metrics.backends)
 
@@ -306,13 +324,8 @@ class AsyncTCPReverseProxy:
                 redact_text(str(exc), redact=self.config.redact_public_ips),
             )
         finally:
-            self.metrics.active_connections -= 1
-            if peer_ip and peer_ip in self._active_per_ip:
-                remaining = self._active_per_ip[peer_ip] - 1
-                if remaining <= 0:
-                    del self._active_per_ip[peer_ip]
-                else:
-                    self._active_per_ip[peer_ip] = remaining
+            if entered_active:
+                self.metrics.active_connections -= 1
             await self._close_writer(client_writer)
 
     async def _relay_streams(

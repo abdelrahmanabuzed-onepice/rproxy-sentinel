@@ -664,4 +664,72 @@ def test_fetch_status_blocks_ssrf_schemes_imds_userinfo_crlf_and_dns_rebinding(m
     assert rc == 1
 
 
+def test_telemetry_security_headers_204_malformed_target_and_per_ip_cancel_cleanup() -> None:
+    async def run() -> None:
+        cfg = ProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            metrics_host="127.0.0.1",
+            metrics_port=0,
+            max_connections_per_ip=1,
+            health_check=HealthCheckConfig(enabled=False),
+            backends=[BackendConfig(host="127.0.0.1", port=9001)],
+        )
+        proxy = AsyncTCPReverseProxy(cfg)
+        await proxy.start()
+        try:
+            assert proxy.metrics_port is not None
+
+            # 1) Verify security headers on /health and RFC 9110 204 without Content-Length
+            def _raw_http(raw_req: bytes) -> str:
+                with socket.create_connection(("127.0.0.1", proxy.metrics_port or 0), timeout=3.0) as sock:
+                    sock.sendall(raw_req)
+                    chunks = []
+                    while True:
+                        data = sock.recv(4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                return b"".join(chunks).decode("latin-1")
+
+            health_raw = await asyncio.to_thread(_raw_http, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert "HTTP/1.1 200 OK" in health_raw
+            assert "Cross-Origin-Resource-Policy: same-origin" in health_raw
+            assert "X-Permitted-Cross-Domain-Policies: none" in health_raw
+
+            fav_raw = await asyncio.to_thread(_raw_http, b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert "HTTP/1.1 204 No Content" in fav_raw
+            assert "Content-Length:" not in fav_raw
+
+            bad_raw = await asyncio.to_thread(_raw_http, b"GET http://[::1/bad HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert "HTTP/1.1 400 Bad Request" in bad_raw
+            assert "Malformed request target" in bad_raw
+
+            # 2) Verify immediate cancellation after _on_client_connected still frees _active_per_ip
+            class _FakeWriter:
+                def get_extra_info(self, key: str):
+                    return ("203.0.113.10", 54321) if key == "peername" else None
+
+                def is_closing(self) -> bool:
+                    return False
+
+                def close(self) -> None:
+                    return None
+
+                async def wait_closed(self) -> None:
+                    return None
+
+            proxy._on_client_connected(asyncio.StreamReader(), _FakeWriter())  # type: ignore[arg-type]
+            assert proxy._active_per_ip.get("203.0.113.10") == 1
+            for task in list(proxy._active_tasks):
+                task.cancel()
+            await asyncio.gather(*list(proxy._active_tasks), return_exceptions=True)
+            assert "203.0.113.10" not in proxy._active_per_ip
+            assert proxy.metrics.active_connections == 0
+        finally:
+            await proxy.stop()
+
+    asyncio.run(run())
+
+
 

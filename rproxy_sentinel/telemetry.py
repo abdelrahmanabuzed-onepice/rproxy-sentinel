@@ -93,6 +93,10 @@ class TelemetryServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        if len(self._tasks) >= 64:
+            logger.warning("Telemetry connection rejected: max concurrent HTTP clients reached (64)")
+            writer.close()
+            return
         task = asyncio.create_task(self._serve_connection(reader, writer), name="rproxy-telemetry-conn")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -128,7 +132,14 @@ class TelemetryServer:
 
             method = parts[0].upper()
             target = parts[1]
-            path = urlsplit(target).path
+            if any(ch in target for ch in ("\r", "\n", "\x00")):
+                await self._send_json(writer, 400, {"error": "Malformed request target"})
+                return
+            try:
+                path = urlsplit(target).path
+            except ValueError:
+                await self._send_json(writer, 400, {"error": "Malformed request target"})
+                return
 
             if method not in ("GET", "HEAD"):
                 await self._send_json(
@@ -205,7 +216,10 @@ class TelemetryServer:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("Telemetry handler error: %s", exc)
+            logger.exception(
+                "Telemetry handler error: %s",
+                redact_text(str(exc) or exc.__class__.__name__, redact=self._metrics.redact_public_ips),
+            )
             try:
                 await self._send_json(writer, 500, {"error": "Internal server error"})
             except Exception as send_exc:
@@ -238,23 +252,26 @@ class TelemetryServer:
         head_only: bool = False,
         csp: str = "default-src 'none'; frame-ancestors 'none'",
     ) -> None:
-        body = text.encode("utf-8")
+        body = b"" if status_code == 204 else text.encode("utf-8")
         reason = _HTTP_STATUS_REASONS.get(status_code, "OK")
+        content_length_line = f"Content-Length: {len(body)}\r\n" if status_code != 204 else ""
         headers = (
             f"HTTP/1.1 {status_code} {reason}\r\n"
             f"Content-Type: {content_type}\r\n"
-            f"Content-Length: {len(body)}\r\n"
+            f"{content_length_line}"
             f"Cache-Control: no-store\r\n"
             f"Content-Security-Policy: {csp}\r\n"
             f"Cross-Origin-Opener-Policy: same-origin\r\n"
+            f"Cross-Origin-Resource-Policy: same-origin\r\n"
             f"X-Content-Type-Options: nosniff\r\n"
             f"X-Frame-Options: DENY\r\n"
+            f"X-Permitted-Cross-Domain-Policies: none\r\n"
             f"Referrer-Policy: no-referrer\r\n"
             f"Connection: close\r\n"
             f"\r\n"
         ).encode("ascii")
         writer.write(headers)
-        if not head_only:
+        if not head_only and status_code != 204:
             writer.write(body)
         await writer.drain()
 
