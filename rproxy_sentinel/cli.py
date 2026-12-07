@@ -8,10 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 import logging
+import math
 import re
 import select
 import signal
 import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -185,6 +187,9 @@ def build_config_from_args(args: argparse.Namespace) -> ProxyConfig:
         idle_timeout=cfg.idle_timeout,
         shutdown_drain_timeout=cfg.shutdown_drain_timeout,
         buffer_size=cfg.buffer_size,
+        max_connections=cfg.max_connections,
+        max_connections_per_ip=cfg.max_connections_per_ip,
+        allowed_client_cidrs=cfg.allowed_client_cidrs,
         redact_public_ips=cfg.redact_public_ips,
         log_level=cfg.log_level,
         circuit_breaker=cfg.circuit_breaker,
@@ -238,6 +243,9 @@ def _is_blocked_telemetry_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Addre
     return any(ip_obj in net for net in _BLOCKED_TELEMETRY_V6_NETS)
 
 
+_BLOCKED_TELEMETRY_SUFFIXES = (".internal", ".onion", ".localdomain", ".home.arpa", ".lan", ".arpa", ".invalid")
+
+
 def _validate_metrics_url(url: str) -> str:
     """Validate telemetry URL against unsafe schemes, CRLF injection, userinfo, and metadata SSRF."""
     cleaned = (url or "").strip()
@@ -246,7 +254,10 @@ def _validate_metrics_url(url: str) -> str:
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned) or re.search(r"%(?:0[da]|00)", cleaned, re.IGNORECASE):
         raise ValueError("Control characters are not allowed in telemetry URL.")
 
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise ValueError("Malformed telemetry URL.") from exc
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError(f"Unsupported telemetry URL scheme: {parsed.scheme or 'none'}")
     if parsed.username or parsed.password:
@@ -255,8 +266,8 @@ def _validate_metrics_url(url: str) -> str:
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise ValueError("Telemetry URL must include a valid host.")
-    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
-        raise ValueError("Access to cloud metadata endpoints is blocked.")
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(_BLOCKED_TELEMETRY_SUFFIXES):
+        raise ValueError("Access to cloud metadata or reserved internal endpoints is blocked.")
 
     try:
         ip_literal = ipaddress.ip_address(host.split("%", 1)[0])
@@ -295,10 +306,20 @@ class _SafeMetricsRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def fetch_status(url: str, timeout: float = 3.0, redact_public_ips: bool = True) -> str:
     safe_url = _validate_metrics_url(url)
+    try:
+        safe_timeout = float(timeout)
+    except (TypeError, ValueError):
+        safe_timeout = 3.0
+    if not math.isfinite(safe_timeout):
+        safe_timeout = 3.0
+    safe_timeout = max(0.2, min(safe_timeout, 30.0))
     req = urllib.request.Request(safe_url, method="GET")
-    opener = urllib.request.build_opener(_SafeMetricsRedirectHandler)
-    with opener.open(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
+    opener = urllib.request.build_opener(
+        _SafeMetricsRedirectHandler,
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
+    with opener.open(req, timeout=safe_timeout) as resp:
+        raw = resp.read(1_048_577)[:1_048_576].decode("utf-8", errors="replace")
     try:
         parsed = json.loads(raw)
         rendered = json.dumps(parsed, indent=2)

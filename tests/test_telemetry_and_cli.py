@@ -732,4 +732,106 @@ def test_telemetry_security_headers_204_malformed_target_and_per_ip_cancel_clean
     asyncio.run(run())
 
 
+def test_cycle225_cli_preserves_cidrs_max_conns_ssrf_suffixes_backend_validation_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import math
+    import urllib.request
+    from rproxy_sentinel import cli, config, redaction
+
+    cfg_path = tmp_path / "proxy.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "listen_host": "127.0.0.1",
+                "listen_port": 0,
+                "backends": ["127.0.0.1:9001"],
+                "max_connections": 42,
+                "max_connections_per_ip": 5,
+                "allowed_client_cidrs": ["127.0.0.1/32", "10.0.0.0/8"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = cli.build_parser().parse_args(["--config", str(cfg_path), "--listen-port", "18099"])
+    loaded_cfg = cli.build_config_from_args(args)
+    assert loaded_cfg.listen_port == 18099
+    assert loaded_cfg.max_connections == 42
+    assert loaded_cfg.max_connections_per_ip == 5
+    assert loaded_cfg.allowed_client_cidrs == ("127.0.0.1/32", "10.0.0.0/8")
+
+    for blocked in (
+        "http://service.onion/status",
+        "http://metrics.localdomain/status",
+        "http://gw.home.arpa/status",
+        "http://[::bad/status",
+    ):
+        with pytest.raises(ValueError):
+            cli._validate_metrics_url(blocked)
+
+    seen_handlers = []
+    seen_timeouts = []
+    seen_read_sizes = []
+
+    class _FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self, n: int = -1) -> bytes:
+            seen_read_sizes.append(n)
+            return b'{"status": "ok"}'
+
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            seen_timeouts.append(timeout)
+            return _FakeResponse()
+
+    def _fake_build_opener(*handlers):
+        seen_handlers.extend(handlers)
+        return _FakeOpener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", _fake_build_opener)
+    payload = cli.fetch_status("http://127.0.0.1:9100/status", timeout=float("nan"))
+    assert json.loads(payload) == {"status": "ok"}
+    assert any(isinstance(h, urllib.request.HTTPSHandler) for h in seen_handlers)
+    assert len(seen_timeouts) == 1
+    assert not math.isnan(seen_timeouts[0]) and 0.2 <= seen_timeouts[0] <= 30.0
+    assert seen_read_sizes == [1_048_577]
+
+    for bad_host in ("http://127.0.0.1", "user@127.0.0.1", "127.0.0.1\x00bad", "127.0.0.1\r\nbad"):
+        with pytest.raises(ValueError):
+            config.BackendConfig(host=bad_host, port=8080)
+
+    with pytest.raises(ValueError):
+        config.CircuitBreakerConfig(failure_threshold=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        config.HealthCheckConfig(unhealthy_threshold=True)  # type: ignore[arg-type]
+
+    bad_bool_cfg = tmp_path / "bad_bool.json"
+    bad_bool_cfg.write_text(
+        json.dumps(
+            {
+                "listen_host": "127.0.0.1",
+                "listen_port": 0,
+                "backends": ["127.0.0.1:9001"],
+                "buffer_size": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        config.load_config(bad_bool_cfg)
+
+    redacted = redaction.redact_text(
+        r"tok1=AQ.Abcdef123456 tok2=SG.Abcdef123456 win=C:\Users\Abdelrahman;ok nix=/home/abdelrahman;ok"
+    )
+    assert "AQ.Abcdef123456" not in redacted
+    assert "SG.Abcdef123456" not in redacted
+    assert r"C:\Users\[REDACTED-USER];ok" in redacted
+    assert "/home/[REDACTED-USER];ok" in redacted
+
+
 

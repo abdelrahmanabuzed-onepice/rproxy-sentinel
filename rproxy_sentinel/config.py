@@ -52,6 +52,12 @@ class BackendConfig:
         if not isinstance(self.host, str) or not self.host.strip():
             raise ValueError("Backend host must be a non-empty string")
         self.host = self.host.strip()
+        if (
+            "://" in self.host
+            or "@" in self.host
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in self.host)
+        ):
+            raise ValueError("Backend host contains invalid URL scheme, userinfo, or control characters")
         if not isinstance(self.port, int) or isinstance(self.port, bool) or not (1 <= self.port <= 65535):
             raise ValueError(f"Backend port must be an integer between 1 and 65535, got {self.port!r}")
         if self.name is not None:
@@ -72,14 +78,14 @@ class CircuitBreakerConfig:
     success_threshold: int = 1
 
     def __post_init__(self) -> None:
-        if self.failure_threshold < 1:
-            raise ValueError("circuit_breaker.failure_threshold must be >= 1")
+        if isinstance(self.failure_threshold, bool) or self.failure_threshold < 1:
+            raise ValueError("circuit_breaker.failure_threshold must be an integer >= 1")
         if not math.isfinite(self.recovery_timeout) or self.recovery_timeout < 0:
             raise ValueError("circuit_breaker.recovery_timeout must be finite and >= 0")
-        if self.half_open_max_calls < 1:
-            raise ValueError("circuit_breaker.half_open_max_calls must be >= 1")
-        if self.success_threshold < 1:
-            raise ValueError("circuit_breaker.success_threshold must be >= 1")
+        if isinstance(self.half_open_max_calls, bool) or self.half_open_max_calls < 1:
+            raise ValueError("circuit_breaker.half_open_max_calls must be an integer >= 1")
+        if isinstance(self.success_threshold, bool) or self.success_threshold < 1:
+            raise ValueError("circuit_breaker.success_threshold must be an integer >= 1")
 
 
 @dataclass
@@ -93,14 +99,16 @@ class HealthCheckConfig:
     healthy_threshold: int = 1
 
     def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("health_check.enabled must be a boolean")
         if not math.isfinite(self.interval_seconds) or self.interval_seconds <= 0:
             raise ValueError("health_check.interval_seconds must be finite and > 0")
         if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
             raise ValueError("health_check.timeout_seconds must be finite and > 0")
-        if self.unhealthy_threshold < 1:
-            raise ValueError("health_check.unhealthy_threshold must be >= 1")
-        if self.healthy_threshold < 1:
-            raise ValueError("health_check.healthy_threshold must be >= 1")
+        if isinstance(self.unhealthy_threshold, bool) or self.unhealthy_threshold < 1:
+            raise ValueError("health_check.unhealthy_threshold must be an integer >= 1")
+        if isinstance(self.healthy_threshold, bool) or self.healthy_threshold < 1:
+            raise ValueError("health_check.healthy_threshold must be an integer >= 1")
 
 
 @dataclass
@@ -149,8 +157,8 @@ class ProxyConfig:
             raise ValueError("idle_timeout must be finite and > 0")
         if not math.isfinite(self.shutdown_drain_timeout) or self.shutdown_drain_timeout < 0:
             raise ValueError("shutdown_drain_timeout must be finite and >= 0")
-        if self.buffer_size < 1024:
-            raise ValueError("buffer_size must be >= 1024")
+        if isinstance(self.buffer_size, bool) or self.buffer_size < 1024:
+            raise ValueError("buffer_size must be an integer >= 1024")
         if isinstance(self.max_connections, bool) or not isinstance(self.max_connections, int) or self.max_connections < 0:
             raise ValueError(f"max_connections must be >= 0 (0 = unlimited), got {self.max_connections!r}")
         if (
