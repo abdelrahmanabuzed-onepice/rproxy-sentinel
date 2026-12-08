@@ -834,4 +834,661 @@ def test_cycle225_cli_preserves_cidrs_max_conns_ssrf_suffixes_backend_validation
     assert "/home/[REDACTED-USER];ok" in redacted
 
 
+def test_cycle250_prometheus_label_injection_bom_cfg_ipv4_oid_redaction_and_utf8_json(tmp_path: Path) -> None:
+    from rproxy_sentinel import cli, config, metrics, redaction
+
+    # 1. Dotted public IP filenames masked while 5-octet OIDs preserved, --private-key, ] boundary, hf_ underscore
+    raw = "proxy_203.0.113.5.log oid=1.2.3.4.5 --private-key pk55 [secret=s22] hf_tok_12345678"
+    cleaned = redaction.redact_text(raw)
+    assert "203.0.113.5" not in cleaned
+    assert "proxy_[REDACTED-IP].log" in cleaned
+    assert "1.2.3.4.5" in cleaned
+    assert "pk55" not in cleaned and "s22" not in cleaned
+    assert "[secret=[REDACTED]]" in cleaned
+    assert "hf_tok_12345678" not in cleaned
+
+    # 2. BackendConfig blocks whitespace in host + load_config supports UTF-8 BOM + Arabic backend label
+    with pytest.raises(ValueError, match="control characters"):
+        config.BackendConfig(host="127.0.0.1 bad", port=8080)
+
+    bom_cfg_file = tmp_path / "bom_proxy.json"
+    bom_cfg_file.write_bytes(
+        json.dumps(
+            {"backends": [{"host": "127.0.0.1", "port": 9001, "name": "خادم\n# HELP forged"}]},
+            ensure_ascii=False,
+        ).encode("utf-8-sig")
+    )
+    loaded = config.load_config(bom_cfg_file)
+    assert loaded.backends[0].label == "خادم\n# HELP forged"
+
+    # 3. Prometheus exporter escapes newline injection inside backend labels
+    collector = metrics.MetricsCollector.from_configs(
+        loaded.backends,
+        loaded.circuit_breaker,
+        loaded.strategy,
+        loaded.listen_host,
+        loaded.listen_port,
+        loaded.redact_public_ips,
+    )
+    prom = collector.to_prometheus()
+    assert "\n# HELP forged" not in prom
+    assert "\\n# HELP forged" in prom
+
+    # 4. Telemetry URL validator handles invalid port cleanly
+    with pytest.raises(ValueError, match="Malformed telemetry port"):
+        cli._validate_metrics_url("http://example.org:99999/metrics")
+
+
+def test_cycle267_json_redaction_alt_ipv4_telemetry_ssrf_port_and_cp1252_arabic_cli(tmp_path: Path) -> None:
+    """Verify Cycle #267 JSON privacy boundaries, alt-IPv4/IP-port telemetry SSRF checks, cp1252 CLI safety, and missing-key config ValueError."""
+    import io
+    from rproxy_sentinel import cli, config, redaction
+
+    # 1. Privacy brace/quote idempotency + short dotted SG. key
+    raw_json = (
+        '{"Authorization": "Bearer secret_tok_99", "sg": "SG.PrefixToken123456.s4", '
+        '"win": "C:\\Users\\Abdelrahman", "nix": "/home/abdelrahman"}'
+    )
+    cleaned = redaction.redact_text(raw_json)
+    assert redaction.redact_text(cleaned) == cleaned
+    for leak in ("secret_tok_99", "PrefixToken123456", ".s4", "Abdelrahman", "abdelrahman"):
+        assert leak not in cleaned
+    assert '"Bearer [REDACTED]"' in cleaned
+    assert '"/home/[REDACTED-USER]"' in cleaned
+
+    # 2. Telemetry URL validator blocks hex/dword/octal IMDS, unspecified, multicast, AND malformed ports on IP/localhost
+    for bad_host in ("0xa9fea9fe", "2852039166", "0251.0376.0251.0376", "0x00000000", "224.0.0.1"):
+        with pytest.raises(ValueError, match="Blocked"):
+            cli._validate_metrics_url(f"http://{bad_host}:9100/metrics")
+    for bad_local_port in ("http://127.0.0.1:99999/metrics", "http://localhost:99999/metrics"):
+        with pytest.raises(ValueError, match="Malformed telemetry port"):
+            cli._validate_metrics_url(bad_local_port)
+
+    # 3. _safe_print writes Arabic output to cp1252 stream without UnicodeEncodeError
+    raw_buf = io.BytesIO()
+    cp_stream = io.TextIOWrapper(raw_buf, encoding="cp1252")
+    cli._safe_print("خادم OK", stream=cp_stream)
+    cp_stream.flush()
+    assert b"OK" in raw_buf.getvalue()
+
+    # 4. Missing backend host key raises ValueError (exit code 2 cleanly) & bool timeout rejected
+    missing_host_cfg = tmp_path / "missing_host.json"
+    missing_host_cfg.write_text(json.dumps({"backends": [{"port": 9001}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="must contain 'host'"):
+        config.load_config(missing_host_cfg)
+    assert cli.main(["--config", str(missing_host_cfg)]) == 2
+    with pytest.raises(ValueError, match="connect_timeout"):
+        config.ProxyConfig(backends=[config.BackendConfig("127.0.0.1", 9001)], connect_timeout=True)  # type: ignore[arg-type]
+
+
+def test_cycle281_paren_privacy_sg_precision_host_whitespace_and_latency_finiteness() -> None:
+    """Verify Cycle #281 parenthesis/SG. redaction, bind-host & telemetry whitespace guards, and NaN/Inf latency immunity."""
+    from rproxy_sentinel import cli, config, metrics, redaction
+
+    sample = (
+        r"(token=parenSec) (C:\Users\abdelrahman) (/home/abdelrahman) "
+        "sg1=SG.abc1234567.xyz1234567890 sg2=SG.PrefixToken123456.s4 sg3=SG.Abcdef123456."
+    )
+    once = redaction.redact_text(sample)
+    assert "(token=[REDACTED])" in once
+    assert r"(C:\Users\[REDACTED-USER])" in once
+    assert "(/home/[REDACTED-USER])" in once
+    for leaked in ("parenSec", "abdelrahman", "abc1234567", "PrefixToken123456", "Abcdef123456"):
+        assert leaked not in once
+    assert once.endswith("[REDACTED].")
+    assert redaction.redact_text(once) == once
+
+    with pytest.raises(ValueError, match="whitespace"):
+        cli._validate_metrics_url("http://bad host.example:9100/metrics")
+    with pytest.raises(ValueError, match="listen_host"):
+        config.ProxyConfig(backends=[config.BackendConfig("127.0.0.1", 9001)], listen_host="127.0.0.1 bad")
+    with pytest.raises(ValueError, match="listen_host"):
+        config.ProxyConfig(backends=[config.BackendConfig("127.0.0.1", 9001)], listen_host="127.0.0.1\r\n")
+    with pytest.raises(ValueError, match="metrics_host"):
+        config.ProxyConfig(backends=[config.BackendConfig("127.0.0.1", 9001)], metrics_host="127.0.0.1\r\n")
+    with pytest.raises(ValueError, match="metrics_host"):
+        config.ProxyConfig(backends=[config.BackendConfig("127.0.0.1", 9001)], metrics_host="127.0.0.1 bad")
+
+    st = metrics.BackendState(index=0, config=config.BackendConfig("127.0.0.1", 9001), circuit_breaker=metrics.CircuitBreaker())
+    st.record_connect_latency(float("nan"))
+    st.record_connect_latency(float("inf"))
+    st.record_connect_latency(True)  # type: ignore[arg-type]
+    st.record_connect_latency(12.5)
+    summary = st.connect_latency_summary()
+    assert summary == {"avg_ms": 12.5, "p50_ms": 12.5, "p95_ms": 12.5, "max_ms": 12.5}
+
+
+def test_cycle303_query_at_preserved_telemetry_tabs_backend_spec_ctl_and_http_ctl() -> None:
+    """Verify Cycle #303 query-@ URL preservation, env KV redaction, tab/%09 SSRF guards, finite probe timeout, and control-char rejection."""
+    from rproxy_sentinel import cli, config, redaction
+
+    url_with_email = "https://example.com/hook?email=ops@corp.org&x_api_key=tok123&db_password=pw456"
+    scrubbed = redaction.redact_text(url_with_email)
+    assert "email=ops@corp.org" in scrubbed
+    assert "tok123" not in scrubbed
+    assert "pw456" not in scrubbed
+
+    url_with_cred = redaction.redact_text("https://admin:s3cr3t@example.com/hook?a=1")
+    assert "https://[REDACTED]@example.com/hook?a=1" == url_with_cred
+
+    for bad_url in (
+        "http://127.0.0.1:9100/metrics\t",
+        "\nhttp://127.0.0.1:9100/metrics",
+        "http://127.0.0.1:9100/metrics%09",
+    ):
+        with pytest.raises(ValueError, match="Control characters"):
+            cli._validate_metrics_url(bad_url)
+
+    for bad_spec in ("127.0.0.1:9001\n", "\t127.0.0.1:9001"):
+        with pytest.raises(ValueError, match="control characters"):
+            config.parse_backend_spec(bad_spec)
+    with pytest.raises(ValueError, match="control characters"):
+        config.BackendConfig(host=" 127.0.0.1\t", port=9001)
+
+    closed_port = _reserve_ephemeral_port()
+    probe_res = cli._probe_backend_tcp(
+        config.BackendConfig("127.0.0.1", closed_port),
+        timeout=float("nan"),
+        redact_public_ips=True,
+    )
+    assert probe_res["reachable"] is False
+
+    async def check_ctl_target() -> None:
+        cfg = ProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            metrics_host="127.0.0.1",
+            metrics_port=0,
+            health_check=HealthCheckConfig(enabled=False),
+            backends=[BackendConfig(host="127.0.0.1", port=closed_port)],
+        )
+        proxy = AsyncTCPReverseProxy(cfg)
+        try:
+            await proxy.start()
+            assert proxy.metrics_port is not None
+            reader, writer = await asyncio.open_connection("127.0.0.1", proxy.metrics_port)
+            writer.write(b"GET /metrics\x07bad HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(4096), timeout=3.0)
+            writer.close()
+            await writer.wait_closed()
+            assert b"400 Bad Request" in raw
+            assert b"Malformed request target" in raw
+        finally:
+            await proxy.stop()
+
+    asyncio.run(check_ctl_target())
+
+
+def test_cycle324_config_symlink_delimiters_metrics_nan_telemetry_origin_and_timeout_bool(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify Cycle #324 config symlink/size guards, host delimiters, metrics NaN/bool safety, and telemetry origin checks."""
+    import os
+    from types import SimpleNamespace
+    from rproxy_sentinel import cli, config, metrics, telemetry
+
+    # 1. Host delimiter injection & non-bool redact_public_ips rejected
+    for bad_host in ("127.0.0.1/evil", "127.0.0.1?a=1", "127.0.0.1#frag"):
+        with pytest.raises(ValueError, match="delimiters"):
+            config.BackendConfig(host=bad_host, port=9001)
+        with pytest.raises(ValueError, match="delimiters"):
+            config.ProxyConfig(backends=[config.BackendConfig("127.0.0.1", 9001)], listen_host=bad_host)
+        with pytest.raises(ValueError, match="delimiters"):
+            config.ProxyConfig(backends=[config.BackendConfig("127.0.0.1", 9001)], metrics_host=bad_host)
+
+    with pytest.raises(ValueError, match="redact_public_ips"):
+        config.ProxyConfig(backends=[config.BackendConfig("127.0.0.1", 9001)], redact_public_ips="false")  # type: ignore[arg-type]
+
+    # 2. load_config rejects control chars, symlinks/NTFS reparse points, and oversized (>10 MiB) files
+    with pytest.raises(ValueError, match="control characters"):
+        config.load_config("bad\x00cfg.json")
+    assert cli.main(["--config", "bad\x01cfg.json"]) == 2
+
+    cfg_file = tmp_path / "proxy.json"
+    cfg_file.write_text(json.dumps({"backends": ["127.0.0.1:9001"]}), encoding="utf-8")
+    real_islink = os.path.islink
+    monkeypatch.setattr("os.path.islink", lambda p: Path(p) == cfg_file or real_islink(p))
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        config.load_config(cfg_file)
+    assert cli.main(["--config", str(cfg_file)]) == 2
+    monkeypatch.undo()
+
+    real_lstat = os.lstat
+    monkeypatch.setattr(
+        "os.lstat",
+        lambda p: SimpleNamespace(st_mode=0, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        if Path(p) == cfg_file
+        else real_lstat(p),
+    )
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        config.load_config(cfg_file)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda self, _orig=Path.stat: SimpleNamespace(st_size=config._MAX_CONFIG_BYTES + 1)
+        if self == cfg_file
+        else _orig(self),
+    )
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        config.load_config(cfg_file)
+    monkeypatch.undo()
+
+    # 3. FixedWindowRateTracker and BackendState reject bool / NaN / Inf timestamps
+    with pytest.raises(ValueError, match="bucket_seconds"):
+        metrics.FixedWindowRateTracker(bucket_seconds=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bucket_seconds"):
+        metrics.FixedWindowRateTracker(bucket_seconds=float("nan"))
+    with pytest.raises(ValueError, match="bucket_count"):
+        metrics.FixedWindowRateTracker(bucket_count=True)  # type: ignore[arg-type]
+
+    tracker = metrics.FixedWindowRateTracker()
+    for bad_now in (True, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            tracker.record_error(now=bad_now)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            tracker.stats(now=bad_now)  # type: ignore[arg-type]
+
+    bs = metrics.BackendState(
+        index=0,
+        config=config.BackendConfig("127.0.0.1", 9001),
+        circuit_breaker=metrics.CircuitBreaker(),
+        health_check_interval_seconds=5.0,
+    )
+    bs.last_checked_monotonic = 10.0
+    with pytest.raises(ValueError, match="finite"):
+        bs.check_age_seconds(now=float("nan"))
+    with pytest.raises(ValueError, match="max_stale_seconds"):
+        bs.is_stale(max_stale_seconds=True, now=12.0)  # type: ignore[arg-type]
+
+    # 4. TelemetryServer init validation, symlink dashboard fallback, non-origin target rejection, and fetch_status bool timeout
+    mc = metrics.MetricsCollector.from_configs(
+        [config.BackendConfig("127.0.0.1", 9001)],
+        config.CircuitBreakerConfig(),
+        "round_robin",
+        "127.0.0.1",
+        0,
+    )
+    with pytest.raises(ValueError, match="port"):
+        telemetry.TelemetryServer(mc, host="127.0.0.1", port=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Telemetry host"):
+        telemetry.TelemetryServer(mc, host="127.0.0.1/bad", port=9100)
+
+    with pytest.raises(ValueError, match="must be a string"):
+        cli._validate_metrics_url(123)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(telemetry, "is_symlink_or_reparse", lambda p: True)
+    fallback_html = telemetry._load_dashboard_html()
+    assert "RProxy Sentinel Telemetry HUD" in fallback_html
+    monkeypatch.undo()
+
+    closed_port = _reserve_ephemeral_port()
+
+    async def verify_non_origin_and_bool_timeout() -> None:
+        cfg = ProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            metrics_host="127.0.0.1",
+            metrics_port=0,
+            health_check=HealthCheckConfig(enabled=False),
+            backends=[BackendConfig(host="127.0.0.1", port=closed_port)],
+        )
+        proxy = AsyncTCPReverseProxy(cfg)
+        try:
+            await proxy.start()
+            assert proxy.metrics_port is not None
+            reader, writer = await asyncio.open_connection("127.0.0.1", proxy.metrics_port)
+            writer.write(b"GET http://evil.example/metrics HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(4096), timeout=3.0)
+            writer.close()
+            await writer.wait_closed()
+            assert b"400 Bad Request" in raw
+            assert b"Malformed request target" in raw
+
+            status_raw = await asyncio.to_thread(
+                cli.fetch_status,
+                f"http://127.0.0.1:{proxy.metrics_port}/health",
+                False,
+            )
+            status_obj = json.loads(status_raw)
+            assert "status" in status_obj
+        finally:
+            await proxy.stop()
+
+    asyncio.run(verify_non_origin_and_bool_timeout())
+
+
+def test_cycle372_imds_local_dns_rebinding_csrf_shutdown_race_and_hud_copy() -> None:
+    """Verify Azure/Oracle IMDS + .local SSRF blocking, Host-header DNS rebinding guard, CSRF redaction, shutdown race guard, and HUD copy control."""
+    from rproxy_sentinel import cli, redaction
+
+    # 1. Expanded Cloud IMDS & .local SSRF blocking + _is_port_available IPv6 brackets/non-str safety
+    for blocked in (
+        "http://168.63.129.16/metadata/instance",
+        "http://192.0.0.192/opc/v2/instance/",
+        "http://metadata.azure.internal/metadata",
+        "http://metadata.tencentyun.com/latest/meta-data",
+        "http://printer.local/metrics",
+    ):
+        with pytest.raises(ValueError):
+            cli._validate_metrics_url(blocked)
+
+    assert cli._is_port_available(123, 8080) is False  # type: ignore[arg-type]
+    free_port = _reserve_ephemeral_port()
+    assert cli._is_port_available("127.0.0.1", free_port) is True
+    assert isinstance(cli._is_port_available("[::1]", 0), bool)
+
+    # 2. Django/Axios csrftoken / x-xsrf-token scrubbing & format_host non-str guards
+    scrubbed = redaction.redact_text("csrftoken=djSecret77 X-XSRF-Token: axSecret88 host=93.184.216.34")
+    assert "djSecret77" not in scrubbed
+    assert "axSecret88" not in scrubbed
+    assert "93.184.216.34" not in scrubbed
+    assert REDACTED_IP in scrubbed
+    assert redaction.format_host(None) == ""  # type: ignore[arg-type]
+    assert redaction.format_host(12345) == "12345"  # type: ignore[arg-type]
+    assert redaction.format_host("8.8.8.8") == REDACTED_IP
+
+    # 3. TelemetryServer Host-header DNS rebinding defense, proxy shutdown race guard & /dashboard copy button
+    async def run_http_and_proxy_checks() -> None:
+        cfg = ProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            metrics_host="127.0.0.1",
+            metrics_port=0,
+            health_check=HealthCheckConfig(enabled=False),
+            backends=[BackendConfig(host="127.0.0.1", port=free_port)],
+        )
+        proxy = AsyncTCPReverseProxy(cfg)
+
+        # Before start (_running=False), _on_client_connected must reject & close immediately without queueing tasks
+        closed_flags = []
+
+        class _MockWriter:
+            def get_extra_info(self, key: str):
+                return ("127.0.0.1", 55555) if key == "peername" else None
+
+            def close(self) -> None:
+                closed_flags.append(True)
+
+        proxy._on_client_connected(asyncio.StreamReader(), _MockWriter())  # type: ignore[arg-type]
+        assert closed_flags == [True]
+        assert proxy.active_task_count == 0
+        assert proxy.metrics.total_rejected == 1
+
+        await proxy.start()
+        try:
+            assert proxy.metrics_port is not None
+
+            def _send_raw(raw_req: bytes) -> str:
+                with socket.create_connection(("127.0.0.1", proxy.metrics_port or 0), timeout=3.0) as sock:
+                    sock.sendall(raw_req)
+                    out = []
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        out.append(chunk)
+                return b"".join(out).decode("latin-1")
+
+            for bad_host_req in (
+                b"GET /metrics HTTP/1.1\r\nHost: evil.example:9100\r\n\r\n",
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n\r\n",
+                b"GET /health HTTP/1.1\r\nHost: user:pass@127.0.0.1\r\n\r\n",
+            ):
+                resp = await asyncio.to_thread(_send_raw, bad_host_req)
+                assert "403 Forbidden" in resp
+                assert "Untrusted Host header" in resp
+
+            for ok_host_req in (
+                b"GET /health HTTP/1.1\r\nHost: localhost:9100\r\n\r\n",
+                b"GET /health HTTP/1.1\r\nHost: [::1]:9100\r\n\r\n",
+            ):
+                resp_ok = await asyncio.to_thread(_send_raw, ok_host_req)
+                assert "200 OK" in resp_ok
+
+            dash_resp = await asyncio.to_thread(
+                _send_raw,
+                b"GET /dashboard HTTP/1.1\r\nHost: 127.0.0.1:9100\r\n\r\n",
+            )
+            assert "200 OK" in dash_resp
+            assert 'id="copyJsonBtn"' in dash_resp
+            assert "copySnapshotJson" in dash_resp
+        finally:
+            await proxy.stop()
+
+    asyncio.run(run_http_and_proxy_checks())
+
+
+def test_cycle_495_relay_error_window_port_collision_health_emergency_and_hud_pills(caplog, monkeypatch) -> None:
+    import asyncio
+    import http.client
+    import json
+    import logging
+
+    import pytest
+
+    from rproxy_sentinel.cli import run_preflight_check
+    from rproxy_sentinel.config import BackendConfig, CircuitBreakerConfig, ProxyConfig
+    from rproxy_sentinel.proxy import AsyncTCPReverseProxy
+    from rproxy_sentinel.telemetry import TelemetryServer, _load_dashboard_html
+
+    # 1. Config _validate_bind_host enforces validation consistently on listen_host & metrics_host
+    for bad_kw in (
+        {"listen_host": "http://127.0.0.1"},
+        {"metrics_host": "127.0.0.1/metrics"},
+        {"listen_host": "127.0.0.1\nbad"},
+        {"metrics_host": " "},
+    ):
+        with pytest.raises(ValueError):
+            ProxyConfig(backends=[BackendConfig("127.0.0.1", 8081)], **bad_kw)  # type: ignore[arg-type]
+
+    # 2. run_preflight_check detects listener/metrics port collisions (same host and wildcard overlap)
+    collide_cfg = ProxyConfig(
+        backends=[BackendConfig("127.0.0.1", 8081)],
+        listen_host="127.0.0.1",
+        listen_port=9100,
+        metrics_host="127.0.0.1",
+        metrics_port=9100,
+    )
+    rep_col, ok_col = run_preflight_check(collide_cfg, probe=False)
+    assert rep_col["port_collision"] is True
+    assert ok_col is False
+
+    wild_cfg = ProxyConfig(
+        backends=[BackendConfig("127.0.0.1", 8081)],
+        listen_host="0.0.0.0",
+        listen_port=9100,
+        metrics_host="127.0.0.1",
+        metrics_port=9100,
+    )
+    rep_w, ok_w = run_preflight_check(wild_cfg, probe=False)
+    assert rep_w["port_collision"] is True
+    assert ok_w is False
+
+    ephemeral_cfg = ProxyConfig(
+        backends=[BackendConfig("127.0.0.1", 8081)],
+        listen_host="127.0.0.1",
+        listen_port=0,
+        metrics_host="127.0.0.1",
+        metrics_port=0,
+    )
+    rep_ok, ok_ephem = run_preflight_check(ephemeral_cfg, probe=False)
+    assert rep_ok["port_collision"] is False
+    assert ok_ephem is True
+
+    # 3. Relay/pipe errors call metrics.record_error() so recent_errors_60s & emergency_mode update on /health
+    async def _verify_relay_errors_and_hud() -> None:
+        async def _echo_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            writer.close()
+
+        backend_srv = await asyncio.start_server(_echo_server, "127.0.0.1", 0)
+        b_port = backend_srv.sockets[0].getsockname()[1]
+
+        proxy_cfg = ProxyConfig(
+            backends=[BackendConfig("127.0.0.1", b_port, name="b1")],
+            listen_host="127.0.0.1",
+            listen_port=0,
+            metrics_host="127.0.0.1",
+            metrics_port=0,
+            idle_timeout=5.0,
+            circuit_breaker=CircuitBreakerConfig(failure_threshold=100, recovery_timeout=5.0),
+        )
+        proxy = AsyncTCPReverseProxy(proxy_cfg)
+        await proxy.start()
+        try:
+            async def _boom_pipe(*_a, **_kw) -> None:
+                raise OSError("Simulated relay drop to 203.0.113.10")
+
+            proxy._pipe = _boom_pipe  # type: ignore[method-assign]
+            for _ in range(10):
+                r, w = await asyncio.open_connection("127.0.0.1", proxy.listen_port)
+                await asyncio.sleep(0.02)
+                w.close()
+                try:
+                    await w.wait_closed()
+                except Exception:
+                    pass
+
+            await asyncio.sleep(0.05)
+            snap = proxy.metrics.snapshot()
+            assert snap["total_errors"] >= 10
+            assert snap["recent_window"]["recent_errors"] >= 10
+            assert snap["emergency_mode"] is True
+
+            def _get(path: str) -> tuple[int, str]:
+                conn = http.client.HTTPConnection("127.0.0.1", proxy.metrics_port, timeout=3.0)
+                try:
+                    conn.request("GET", path)
+                    resp = conn.getresponse()
+                    return resp.status, resp.read().decode("utf-8", errors="replace")
+                finally:
+                    conn.close()
+
+            h_code, h_body = await asyncio.to_thread(_get, "/health")
+            assert h_code == 200
+            health_json = json.loads(h_body)
+            assert health_json["emergency_mode"] is True
+
+            d_code, d_body = await asyncio.to_thread(_get, "/dashboard")
+            assert d_code == 200
+            assert 'String(state || "").toLowerCase()' in d_body
+            assert 'String(b.circuit_state || "").toUpperCase() === "OPEN"' in d_body
+        finally:
+            await proxy.stop()
+            backend_srv.close()
+            await backend_srv.wait_closed()
+
+    asyncio.run(_verify_relay_errors_and_hud())
+
+    # 4. _load_dashboard_html fallback debug log redacts Windows user paths & public IPs
+    def _raise_stat(_path):
+        raise OSError(r"Read failed for C:\Users\abdelrahman\dash.html on 198.51.100.77")
+
+    with caplog.at_level(logging.DEBUG, logger="rproxy_sentinel.telemetry"), monkeypatch.context() as mp:
+        mp.setattr("rproxy_sentinel.telemetry.is_symlink_or_reparse", lambda _p: False)
+        mp.setattr("rproxy_sentinel.telemetry.has_symlink_or_reparse_ancestor", lambda _p: False)
+        mp.setattr("rproxy_sentinel.telemetry.os.lstat", _raise_stat)
+        html = _load_dashboard_html()
+        assert "RProxy Sentinel Telemetry HUD" in html
+    assert "Task exception was never retrieved" not in caplog.text
+    assert "abdelrahman" not in caplog.text
+    assert "198.51.100.77" not in caplog.text
+    assert "[REDACTED-USER]" in caplog.text
+    assert "[REDACTED-IP]" in caplog.text
+
+
+def test_cycle_512_kv_ampersand_dashboard_toctou_and_health_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify URL query '&' survival after KV redaction, TOCTOU-guarded dashboard loading, and recovered last_error cleanup."""
+    import os
+    from types import SimpleNamespace
+    from rproxy_sentinel.config import BackendConfig, CircuitBreakerConfig, HealthCheckConfig
+    from rproxy_sentinel.health import HealthChecker
+    from rproxy_sentinel.metrics import MetricsCollector
+    from rproxy_sentinel.redaction import redact_text
+    from rproxy_sentinel.telemetry import _load_dashboard_html
+
+    # 1. URL query parameters separated by '&' survive KV redaction cleanly
+    raw_url = "https://203.0.113.45:9100/metrics?token=topSecret99&next=ok&api_key=keyVal88&format=json"
+    redacted_url = redact_text(raw_url, redact=True)
+    assert "topSecret99" not in redacted_url
+    assert "keyVal88" not in redacted_url
+    assert "203.0.113.45" not in redacted_url
+    assert "token=[REDACTED]&next=ok" in redacted_url
+    assert "api_key=[REDACTED]&format=json" in redacted_url
+    assert redact_text(redacted_url, redact=True) == redacted_url
+
+    # 2. _load_dashboard_html enforces read_safe_text_file fstat inode parity (TOCTOU swap triggers fallback HUD)
+    real_fstat = os.fstat
+    with monkeypatch.context() as mp:
+        mp.setattr("rproxy_sentinel.redaction.is_symlink_or_reparse", lambda _p: False)
+        mp.setattr("rproxy_sentinel.redaction.has_symlink_or_reparse_ancestor", lambda _p: False)
+        mp.setattr("rproxy_sentinel.telemetry.is_symlink_or_reparse", lambda _p: False)
+        mp.setattr("rproxy_sentinel.telemetry.has_symlink_or_reparse_ancestor", lambda _p: False)
+
+        def _swapped_fstat(fd: int):
+            st = real_fstat(fd)
+            return SimpleNamespace(st_mode=st.st_mode, st_size=st.st_size, st_dev=st.st_dev, st_ino=st.st_ino + 1)
+
+        mp.setattr("rproxy_sentinel.redaction.os.fstat", _swapped_fstat)
+        fallback_html = _load_dashboard_html()
+        assert "RProxy Sentinel Telemetry HUD" in fallback_html
+        assert "Obsidian Telemetry HUD" not in fallback_html
+
+    # 3. HealthChecker clears stale backend.last_error upon active health recovery
+    async def _verify_health_error_clear() -> None:
+        mc = MetricsCollector.from_configs(
+            [BackendConfig(host="127.0.0.1", port=1, name="recovering-up")],
+            CircuitBreakerConfig(),
+            strategy="round_robin",
+            listen_host="127.0.0.1",
+            listen_port=8080,
+            redact_public_ips=True,
+            health_check_interval_seconds=1.0,
+        )
+        hc = HealthChecker(
+            mc.backends,
+            HealthCheckConfig(
+                enabled=True,
+                interval_seconds=1.0,
+                timeout_seconds=0.2,
+                unhealthy_threshold=1,
+                healthy_threshold=1,
+            ),
+            redact_public_ips=True,
+        )
+
+        class _DummyWriter:
+            def close(self) -> None:
+                return None
+
+            async def wait_closed(self) -> None:
+                return None
+
+        async def _fail_open(_host: str, _port: int):
+            raise OSError("Simulated connect refused from 198.51.100.22")
+
+        with monkeypatch.context() as mp:
+            mp.setattr("rproxy_sentinel.health.asyncio.open_connection", _fail_open)
+            await hc.probe_once()
+
+        assert mc.backends[0].healthy is False
+        assert mc.backends[0].last_error is not None
+        assert "198.51.100.22" not in mc.backends[0].last_error
+
+        async def _ok_open(_host: str, _port: int):
+            return None, _DummyWriter()
+
+        with monkeypatch.context() as mp:
+            mp.setattr("rproxy_sentinel.health.asyncio.open_connection", _ok_open)
+            await hc.probe_once()
+
+        assert mc.backends[0].healthy is True
+        assert mc.backends[0].last_error is None
+
+    asyncio.run(_verify_health_error_clear())
 

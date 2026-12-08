@@ -40,6 +40,17 @@ def _require_str(value: Any, field_name: str) -> str:
     return value
 
 
+def _validate_bind_host(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{field_name} contains invalid control characters")
+    clean = value.strip()
+    if "://" in clean or any(ch in clean for ch in ("@", "/", "\\", "?", "#")) or any(ch.isspace() for ch in clean):
+        raise ValueError(f"{field_name} contains invalid delimiters or internal whitespace")
+    return clean
+
+
 @dataclass
 class BackendConfig:
     """Upstream TCP backend definition."""
@@ -51,13 +62,16 @@ class BackendConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.host, str) or not self.host.strip():
             raise ValueError("Backend host must be a non-empty string")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in self.host):
+            raise ValueError("Backend host contains invalid URL scheme, userinfo, or control characters")
         self.host = self.host.strip()
         if (
             "://" in self.host
             or "@" in self.host
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in self.host)
+            or any(ch in self.host for ch in ("/", "\\", "?", "#", ";"))
+            or any(ch.isspace() for ch in self.host)
         ):
-            raise ValueError("Backend host contains invalid URL scheme, userinfo, or control characters")
+            raise ValueError("Backend host contains invalid URL scheme, userinfo, delimiters, whitespace, or control characters")
         if not isinstance(self.port, int) or isinstance(self.port, bool) or not (1 <= self.port <= 65535):
             raise ValueError(f"Backend port must be an integer between 1 and 65535, got {self.port!r}")
         if self.name is not None:
@@ -134,14 +148,10 @@ class ProxyConfig:
     health_check: HealthCheckConfig = field(default_factory=HealthCheckConfig)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.listen_host, str) or not self.listen_host.strip():
-            raise ValueError("listen_host must be a non-empty string")
-        self.listen_host = self.listen_host.strip()
+        self.listen_host = _validate_bind_host(self.listen_host, "listen_host")
         if not isinstance(self.listen_port, int) or isinstance(self.listen_port, bool) or not (0 <= self.listen_port <= 65535):
             raise ValueError(f"listen_port must be between 0 and 65535, got {self.listen_port!r}")
-        if not isinstance(self.metrics_host, str) or not self.metrics_host.strip():
-            raise ValueError("metrics_host must be a non-empty string")
-        self.metrics_host = self.metrics_host.strip()
+        self.metrics_host = _validate_bind_host(self.metrics_host, "metrics_host")
         if self.metrics_port is not None:
             if (
                 not isinstance(self.metrics_port, int)
@@ -151,11 +161,11 @@ class ProxyConfig:
                 raise ValueError(f"metrics_port must be None or between 0 and 65535, got {self.metrics_port!r}")
         if self.strategy not in VALID_STRATEGIES:
             raise ValueError(f"strategy must be one of {VALID_STRATEGIES}, got {self.strategy!r}")
-        if not math.isfinite(self.connect_timeout) or self.connect_timeout <= 0:
+        if isinstance(self.connect_timeout, bool) or not math.isfinite(self.connect_timeout) or self.connect_timeout <= 0:
             raise ValueError("connect_timeout must be finite and > 0")
-        if not math.isfinite(self.idle_timeout) or self.idle_timeout <= 0:
+        if isinstance(self.idle_timeout, bool) or not math.isfinite(self.idle_timeout) or self.idle_timeout <= 0:
             raise ValueError("idle_timeout must be finite and > 0")
-        if not math.isfinite(self.shutdown_drain_timeout) or self.shutdown_drain_timeout < 0:
+        if isinstance(self.shutdown_drain_timeout, bool) or not math.isfinite(self.shutdown_drain_timeout) or self.shutdown_drain_timeout < 0:
             raise ValueError("shutdown_drain_timeout must be finite and >= 0")
         if isinstance(self.buffer_size, bool) or self.buffer_size < 1024:
             raise ValueError("buffer_size must be an integer >= 1024")
@@ -179,6 +189,10 @@ class ProxyConfig:
                 raise ValueError(f"Invalid CIDR in allowed_client_cidrs: {raw_cidr!r}") from exc
             normalized_cidrs.append(str(net))
         self.allowed_client_cidrs = tuple(normalized_cidrs)
+        if not isinstance(self.redact_public_ips, bool):
+            raise ValueError("redact_public_ips must be a boolean")
+        if not isinstance(self.log_level, str):
+            raise ValueError("log_level must be a string")
         self.log_level = self.log_level.upper()
         if self.log_level not in VALID_LOG_LEVELS:
             raise ValueError(f"log_level must be one of {VALID_LOG_LEVELS}, got {self.log_level!r}")
@@ -203,8 +217,8 @@ class ProxyConfig:
                     raise ValueError(f"backends[{idx}] must contain 'host' and 'port'")
                 backends.append(
                     BackendConfig(
-                        host=_require_str(item["host"], f"backends[{idx}].host"),
-                        port=_require_int(item["port"], f"backends[{idx}].port"),
+                        host=_require_str(item.get("host"), f"backends[{idx}].host"),
+                        port=_require_int(item.get("port"), f"backends[{idx}].port"),
                         name=item.get("name"),
                     )
                 )
@@ -273,6 +287,8 @@ class ProxyConfig:
 
 def parse_backend_spec(spec: str) -> BackendConfig:
     """Parse a 'host:port' or '[ipv6]:port' backend specification."""
+    if not isinstance(spec, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in spec):
+        raise ValueError("Backend spec contains invalid control characters")
     raw = spec.strip()
     if raw.startswith("["):
         end_bracket = raw.find("]")
@@ -293,9 +309,18 @@ def parse_backend_spec(spec: str) -> BackendConfig:
     return BackendConfig(host=host, port=port)
 
 
+_MAX_CONFIG_BYTES = 10 * 1024 * 1024
+
+
 def load_config(path: Union[str, Path]) -> ProxyConfig:
-    """Load and validate a ProxyConfig from a UTF-8 JSON file."""
-    cfg_path = Path(path)
-    text = cfg_path.read_text(encoding="utf-8")
+    """Load and validate a ProxyConfig from a UTF-8 (or UTF-8 BOM) JSON file."""
+    from .redaction import read_safe_text_file
+
+    text = read_safe_text_file(
+        path,
+        max_bytes=_MAX_CONFIG_BYTES,
+        encoding="utf-8-sig",
+        label="config path",
+    )
     data = json.loads(text)
     return ProxyConfig.from_dict(data)

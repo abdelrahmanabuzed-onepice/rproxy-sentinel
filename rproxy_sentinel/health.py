@@ -75,15 +75,17 @@ class HealthChecker:
             backend.consecutive_health_failures = 0
             backend.consecutive_health_successes += 1
 
-            if not backend.healthy and backend.consecutive_health_successes >= self._config.healthy_threshold:
-                backend.healthy = True
-                logger.info(
-                    "Backend %s (%s:%d) recovered and marked healthy (%.2f ms)",
-                    backend.display_label(self._redact_public_ips),
-                    host_label,
-                    backend.port,
-                    elapsed_ms,
-                )
+            if backend.consecutive_health_successes >= self._config.healthy_threshold:
+                backend.last_error = None
+                if not backend.healthy:
+                    backend.healthy = True
+                    logger.info(
+                        "Backend %s (%s:%d) recovered and marked healthy (%.2f ms)",
+                        backend.display_label(self._redact_public_ips),
+                        host_label,
+                        backend.port,
+                        elapsed_ms,
+                    )
         except asyncio.CancelledError:
             raise
         except (OSError, asyncio.TimeoutError) as exc:
@@ -110,7 +112,10 @@ class HealthChecker:
                 try:
                     await writer.wait_closed()
                 except Exception as close_exc:
-                    logger.debug("Health probe writer close ignored: %s", close_exc)
+                    logger.debug(
+                        "Health probe writer close ignored: %s",
+                        redact_text(str(close_exc), redact=self._redact_public_ips),
+                    )
 
     def _jittered_interval(self) -> float:
         """Apply bounded deterministic-seeded jitter when interval >= 0.5s to prevent thundering herds."""

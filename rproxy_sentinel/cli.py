@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import ipaddress
 import json
 import logging
@@ -218,9 +219,13 @@ _BLOCKED_METADATA_HOSTS = frozenset({
     "metadata.goog",
     "metadata",
     "instance-data",
+    "metadata.azure.internal",
+    "metadata.tencentyun.com",
 })
 _BLOCKED_TELEMETRY_V4_NETS = (
     ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("168.63.129.16/32"),
+    ipaddress.ip_network("192.0.0.192/32"),
     ipaddress.ip_network("100.100.100.200/32"),
     ipaddress.ip_network("0.0.0.0/8"),
 )
@@ -243,16 +248,19 @@ def _is_blocked_telemetry_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Addre
     return any(ip_obj in net for net in _BLOCKED_TELEMETRY_V6_NETS)
 
 
-_BLOCKED_TELEMETRY_SUFFIXES = (".internal", ".onion", ".localdomain", ".home.arpa", ".lan", ".arpa", ".invalid")
+_BLOCKED_TELEMETRY_SUFFIXES = (".internal", ".onion", ".local", ".localdomain", ".home.arpa", ".lan", ".arpa", ".invalid")
 
 
 def _validate_metrics_url(url: str) -> str:
-    """Validate telemetry URL against unsafe schemes, CRLF injection, userinfo, and metadata SSRF."""
-    cleaned = (url or "").strip()
+    """Validate telemetry URL against unsafe schemes, CRLF/tab injection, userinfo, and metadata SSRF."""
+    if not isinstance(url, str):
+        raise ValueError("Telemetry URL must be a string.")
+    raw = url
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or re.search(r"%(?:0[9da]|00)", raw, re.IGNORECASE):
+        raise ValueError("Control characters are not allowed in telemetry URL.")
+    cleaned = raw.strip()
     if not cleaned:
         raise ValueError("Telemetry URL cannot be empty.")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned) or re.search(r"%(?:0[da]|00)", cleaned, re.IGNORECASE):
-        raise ValueError("Control characters are not allowed in telemetry URL.")
 
     try:
         parsed = urlsplit(cleaned)
@@ -263,25 +271,37 @@ def _validate_metrics_url(url: str) -> str:
     if parsed.username or parsed.password:
         raise ValueError("Embedded credentials in telemetry URL are not allowed.")
 
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Malformed telemetry port.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Telemetry port out of range (1..65535).")
+
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        raise ValueError("Telemetry URL must include a valid host.")
+    if not host or any(ch.isspace() for ch in host):
+        raise ValueError("Telemetry URL must include a valid host without whitespace.")
     if host in _BLOCKED_METADATA_HOSTS or host.endswith(_BLOCKED_TELEMETRY_SUFFIXES):
         raise ValueError("Access to cloud metadata or reserved internal endpoints is blocked.")
 
+    clean_ip = host.strip("[]").split("%", 1)[0]
+    ip_literal = None
     try:
-        ip_literal = ipaddress.ip_address(host.split("%", 1)[0])
+        ip_literal = ipaddress.ip_address(clean_ip)
+    except ValueError:
+        if clean_ip and not any(ch.isspace() for ch in clean_ip):
+            try:
+                ip_literal = ipaddress.IPv4Address(socket.inet_aton(clean_ip))
+            except OSError:
+                ip_literal = None
+    if ip_literal is not None:
         if _is_blocked_telemetry_ip(ip_literal):
             raise ValueError("Blocked non-routable/metadata IP target for telemetry URL.")
         return cleaned
-    except ValueError as exc:
-        if "Blocked " in str(exc):
-            raise
 
     if host != "localhost":
-        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
         try:
-            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
         except socket.gaierror:
             infos = []
         for info in infos:
@@ -296,21 +316,43 @@ def _validate_metrics_url(url: str) -> str:
     return cleaned
 
 
+_SENSITIVE_REDIRECT_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "x-goog-api-key",
+        "x-auth-token",
+    }
+)
+
+
 class _SafeMetricsRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Validate HTTP redirect destinations before following to prevent metadata/scheme SSRF."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         _validate_metrics_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            src = urlsplit(req.full_url)
+            dst = urlsplit(redirected.full_url)
+            if (src.scheme.lower(), src.netloc.lower()) != (dst.scheme.lower(), dst.netloc.lower()):
+                for hdr_map in (getattr(redirected, "headers", None), getattr(redirected, "unredirected_hdrs", None)):
+                    if isinstance(hdr_map, dict):
+                        for key in list(hdr_map.keys()):
+                            if str(key).lower() in _SENSITIVE_REDIRECT_HEADERS:
+                                hdr_map.pop(key, None)
+        return redirected
 
 
 def fetch_status(url: str, timeout: float = 3.0, redact_public_ips: bool = True) -> str:
     safe_url = _validate_metrics_url(url)
     try:
-        safe_timeout = float(timeout)
+        safe_timeout = 3.0 if isinstance(timeout, bool) else float(timeout)
     except (TypeError, ValueError):
         safe_timeout = 3.0
-    if not math.isfinite(safe_timeout):
+    if not math.isfinite(safe_timeout) or safe_timeout <= 0:
         safe_timeout = 3.0
     safe_timeout = max(0.2, min(safe_timeout, 30.0))
     req = urllib.request.Request(safe_url, method="GET")
@@ -319,10 +361,13 @@ def fetch_status(url: str, timeout: float = 3.0, redact_public_ips: bool = True)
         urllib.request.HTTPSHandler(context=ssl.create_default_context()),
     )
     with opener.open(req, timeout=safe_timeout) as resp:
-        raw = resp.read(1_048_577)[:1_048_576].decode("utf-8", errors="replace")
+        raw_bytes = resp.read(1_048_577)
+    if len(raw_bytes) > 1_048_576:
+        raise ValueError("Telemetry response exceeded 1 MiB limit")
+    raw = raw_bytes.decode("utf-8", errors="replace")
     try:
         parsed = json.loads(raw)
-        rendered = json.dumps(parsed, indent=2)
+        rendered = json.dumps(parsed, indent=2, ensure_ascii=False)
     except json.JSONDecodeError:
         rendered = raw.rstrip("\n")
     return redact_text(rendered, redact=redact_public_ips)
@@ -330,14 +375,19 @@ def fetch_status(url: str, timeout: float = 3.0, redact_public_ips: bool = True)
 
 def _is_port_available(host: str, port: int) -> bool:
     """Check whether TCP host:port can be bound locally right now without leaving a socket open."""
+    if not isinstance(host, str) or isinstance(port, bool) or not isinstance(port, int):
+        return False
     if port <= 0:
         return True
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    bind_host = host.strip().strip("[]").split("%", 1)[0]
+    if not bind_host:
+        return False
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
     try:
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            sock.bind((host, port))
+            sock.bind((bind_host, port))
         return True
     except OSError:
         return False
@@ -347,12 +397,19 @@ def _probe_backend_tcp(backend: BackendConfig, timeout: float, redact_public_ips
     """Probe an upstream backend via TCP connect and passively sniff any greeting banner."""
     safe_host = format_host(backend.host, redact=redact_public_ips)
     safe_label = redact_text(backend.label, redact=redact_public_ips)
+    try:
+        safe_timeout = 3.0 if isinstance(timeout, bool) else float(timeout)
+    except (TypeError, ValueError):
+        safe_timeout = 3.0
+    if not math.isfinite(safe_timeout) or safe_timeout <= 0:
+        safe_timeout = 3.0
+    safe_timeout = max(0.05, min(safe_timeout, 30.0))
     started = time.perf_counter()
     banner = ""
     try:
-        with socket.create_connection((backend.host, backend.port), timeout=timeout) as sock:
+        with socket.create_connection((backend.host, backend.port), timeout=safe_timeout) as sock:
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            ready, _, _ = select.select([sock], [], [], min(0.15, timeout))
+            ready, _, _ = select.select([sock], [], [], min(0.15, safe_timeout))
             if ready:
                 try:
                     raw_banner = sock.recv(256)
@@ -408,6 +465,19 @@ def run_preflight_check(config: ProxyConfig, probe: bool = False) -> Tuple[Dict[
                 }
             )
 
+    listen_norm = config.listen_host.strip().strip("[]").split("%", 1)[0].lower()
+    metrics_norm = config.metrics_host.strip().strip("[]").split("%", 1)[0].lower()
+    port_collision = bool(
+        config.metrics_port is not None
+        and config.listen_port > 0
+        and config.metrics_port == config.listen_port
+        and (
+            listen_norm == metrics_norm
+            or listen_norm in ("0.0.0.0", "::")
+            or metrics_norm in ("0.0.0.0", "::")
+        )
+    )
+
     report: Dict[str, Any] = {
         "valid": True,
         "listen": f"{format_host(config.listen_host, redact=redact)}:{config.listen_port}",
@@ -419,6 +489,7 @@ def run_preflight_check(config: ProxyConfig, probe: bool = False) -> Tuple[Dict[
         "strategy": config.strategy,
         "redact_public_ips": redact,
         "probed": probe,
+        "port_collision": port_collision,
         "all_backends_reachable": all_reachable if probe else None,
         "listen_port_available": _is_port_available(config.listen_host, config.listen_port) if probe else None,
         "metrics_port_available": (
@@ -428,7 +499,7 @@ def run_preflight_check(config: ProxyConfig, probe: bool = False) -> Tuple[Dict[
         ),
         "backends": backend_reports,
     }
-    return report, (all_reachable if probe else True)
+    return report, (not port_collision) and (all_reachable if probe else True)
 
 
 async def _run_proxy_until_stopped(config: ProxyConfig) -> None:
@@ -477,6 +548,17 @@ async def _run_proxy_until_stopped(config: ProxyConfig) -> None:
         await proxy.stop()
 
 
+def _safe_print(text: str, *, stream: Optional[Any] = None) -> None:
+    """Print Unicode/Arabic telemetry safely even when Windows stdout/stderr uses cp1252."""
+    out = sys.stdout if stream is None else stream
+    try:
+        print(text, file=out)
+    except UnicodeEncodeError:
+        enc = getattr(out, "encoding", None) or "utf-8"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=out)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -488,24 +570,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.metrics_url,
                 redact_public_ips=redact,
             )
-            print(output)
+            _safe_print(output)
             return 0
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError) as exc:
             safe_url = redact_text(args.metrics_url, redact=redact)
             err = redact_text(str(exc), redact=redact)
-            print(f"Failed to query status from {safe_url}: {err}", file=sys.stderr)
+            _safe_print(f"Failed to query status from {safe_url}: {err}", stream=sys.stderr)
             return 1
 
     try:
         config = build_config_from_args(args)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         err = redact_text(str(exc), redact=redact)
-        print(f"Configuration error: {err}", file=sys.stderr)
+        _safe_print(f"Configuration error: {err}", stream=sys.stderr)
         return 2
 
     if args.check or args.probe:
         report, ok = run_preflight_check(config, probe=args.probe)
-        print(redact_text(json.dumps(report, indent=2, ensure_ascii=False), redact=config.redact_public_ips))
+        _safe_print(redact_text(json.dumps(report, indent=2, ensure_ascii=False), redact=config.redact_public_ips))
         return 0 if ok else 1
 
     configure_logging(config.log_level, config.redact_public_ips)
@@ -516,6 +598,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         pass
     except OSError as exc:
         err = redact_text(str(exc), redact=config.redact_public_ips)
-        print(f"Proxy startup error: {err}", file=sys.stderr)
+        _safe_print(f"Proxy startup error: {err}", stream=sys.stderr)
         return 1
     return 0

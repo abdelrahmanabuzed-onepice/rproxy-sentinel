@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -16,11 +17,29 @@ class FixedWindowRateTracker:
     """Fixed-memory O(1) monotonic sliding-window counter for errors and rejections."""
 
     def __init__(self, bucket_seconds: float = 5.0, bucket_count: int = 12) -> None:
-        self._bucket_seconds = max(0.5, float(bucket_seconds))
-        self._bucket_count = max(1, int(bucket_count))
+        if isinstance(bucket_seconds, bool) or not isinstance(bucket_seconds, (int, float)):
+            raise ValueError("bucket_seconds must be a finite positive number")
+        secs = float(bucket_seconds)
+        if not math.isfinite(secs) or secs <= 0:
+            raise ValueError("bucket_seconds must be a finite positive number")
+        if isinstance(bucket_count, bool) or not isinstance(bucket_count, int) or bucket_count < 1:
+            raise ValueError("bucket_count must be an integer >= 1")
+        self._bucket_seconds = max(0.5, secs)
+        self._bucket_count = bucket_count
         self._error_buckets: List[int] = [0] * self._bucket_count
         self._reject_buckets: List[int] = [0] * self._bucket_count
         self._bucket_ids: List[int] = [-1] * self._bucket_count
+
+    @staticmethod
+    def _coerce_now(now: Optional[float]) -> float:
+        if now is None:
+            return time.monotonic()
+        if isinstance(now, bool) or not isinstance(now, (int, float)):
+            raise ValueError("now must be a finite number")
+        val = float(now)
+        if not math.isfinite(val):
+            raise ValueError("now must be finite")
+        return val
 
     @property
     def window_seconds(self) -> float:
@@ -36,15 +55,15 @@ class FixedWindowRateTracker:
         return idx
 
     def record_error(self, now: Optional[float] = None) -> None:
-        ts = time.monotonic() if now is None else float(now)
+        ts = self._coerce_now(now)
         self._error_buckets[self._slot(ts)] += 1
 
     def record_rejected(self, now: Optional[float] = None) -> None:
-        ts = time.monotonic() if now is None else float(now)
+        ts = self._coerce_now(now)
         self._reject_buckets[self._slot(ts)] += 1
 
     def stats(self, now: Optional[float] = None) -> Dict[str, Any]:
-        ts = time.monotonic() if now is None else float(now)
+        ts = self._coerce_now(now)
         current_id = int(ts // self._bucket_seconds)
         recent_errors = 0
         recent_rejected = 0
@@ -92,7 +111,12 @@ class BackendState:
             latest = self.last_success_monotonic
         if latest is None:
             return None
-        ts = time.monotonic() if now is None else float(now)
+        if now is None:
+            ts = time.monotonic()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
+                raise ValueError("now must be a finite number")
+            ts = float(now)
         return round(max(0.0, ts - latest), 3)
 
     def is_stale(self, max_stale_seconds: Optional[float] = None, now: Optional[float] = None) -> bool:
@@ -103,6 +127,8 @@ class BackendState:
             if interval is None:
                 return False
             threshold = max(15.0, 3.0 * float(interval))
+        elif isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(float(threshold)) or float(threshold) < 0:
+            raise ValueError("max_stale_seconds must be a finite non-negative number")
         age = self.check_age_seconds(now=now)
         if age is None:
             return interval is not None
@@ -110,13 +136,18 @@ class BackendState:
 
     def record_connect_latency(self, latency_ms: float) -> None:
         """Record upstream TCP connect duration in milliseconds (bounded ring buffer)."""
-        self.connect_latencies_ms.append(round(max(0.0, float(latency_ms)), 3))
+        if isinstance(latency_ms, bool):
+            return
+        val = float(latency_ms)
+        if not math.isfinite(val):
+            return
+        self.connect_latencies_ms.append(round(max(0.0, val), 3))
 
     def connect_latency_summary(self) -> Dict[str, Optional[float]]:
         """Compute avg, p50, p95, and max connect latency in milliseconds."""
-        if not self.connect_latencies_ms:
+        ordered = sorted(float(x) for x in self.connect_latencies_ms if math.isfinite(float(x)))
+        if not ordered:
             return {"avg_ms": None, "p50_ms": None, "p95_ms": None, "max_ms": None}
-        ordered = sorted(self.connect_latencies_ms)
         n = len(ordered)
 
         def _pct(q: float) -> float:
@@ -289,6 +320,9 @@ class MetricsCollector:
             "# HELP rproxy_healthy_backends Number of currently healthy backends.",
             "# TYPE rproxy_healthy_backends gauge",
             f"rproxy_healthy_backends {snap['healthy_backends']}",
+            "# HELP rproxy_emergency_mode Whether proxy emergency mode is active (1=active, 0=normal).",
+            "# TYPE rproxy_emergency_mode gauge",
+            f"rproxy_emergency_mode {1 if snap['emergency_mode'] else 0}",
             "# HELP rproxy_recent_errors_60s Connection or upstream errors within the trailing 60s window.",
             "# TYPE rproxy_recent_errors_60s gauge",
             f"rproxy_recent_errors_60s {snap['recent_window']['recent_errors']}",
@@ -297,6 +331,10 @@ class MetricsCollector:
             f"rproxy_recent_rejected_60s {snap['recent_window']['recent_rejected']}",
             "# HELP rproxy_backend_healthy Upstream backend health state (1=healthy, 0=unhealthy).",
             "# TYPE rproxy_backend_healthy gauge",
+            "# HELP rproxy_backend_circuit_open Upstream backend circuit breaker open state (1=OPEN, 0=CLOSED/HALF_OPEN).",
+            "# TYPE rproxy_backend_circuit_open gauge",
+            "# HELP rproxy_backend_stale Whether backend health telemetry exceeds stale threshold (1=stale, 0=fresh).",
+            "# TYPE rproxy_backend_stale gauge",
             "# HELP rproxy_backend_check_age_seconds Seconds since last health check or live connection (-1 if unchecked).",
             "# TYPE rproxy_backend_check_age_seconds gauge",
             "# HELP rproxy_backend_bytes_in Total bytes sent to upstream backend.",
@@ -307,11 +345,20 @@ class MetricsCollector:
             "# TYPE rproxy_backend_connect_p95_ms gauge",
         ]
         for b in snap["backends"]:
-            lbl = str(b["id"]).replace("\\", "\\\\").replace('"', '\\"')
+            lbl = (
+                str(b["id"])
+                .replace("\\", "\\\\")
+                .replace('"', '\\"')
+                .replace("\r", "")
+                .replace("\n", "\\n")
+            )
             tag = f'backend="{lbl}",index="{b["index"]}"'
-            healthy_val = 1 if (b["healthy"] and b["circuit_state"] != "open") else 0
+            is_open = str(b.get("circuit_state", "")).upper() == CircuitState.OPEN.value
+            healthy_val = 1 if (b["healthy"] and not is_open) else 0
             age_val = b.get("check_age_seconds")
             lines.append(f"rproxy_backend_healthy{{{tag}}} {healthy_val}")
+            lines.append(f"rproxy_backend_circuit_open{{{tag}}} {1 if is_open else 0}")
+            lines.append(f"rproxy_backend_stale{{{tag}}} {1 if b.get('stale') else 0}")
             lines.append(f"rproxy_backend_check_age_seconds{{{tag}}} {age_val if age_val is not None else -1}")
             lines.append(f"rproxy_backend_bytes_in{{{tag}}} {b['bytes_in']}")
             lines.append(f"rproxy_backend_bytes_out{{{tag}}} {b['bytes_out']}")

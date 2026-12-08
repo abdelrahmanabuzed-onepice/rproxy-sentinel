@@ -190,6 +190,7 @@
       </div>
       <div class="controls">
         <span id="statusPill" class="pill neutral">CONNECTING</span>
+        <button id="copyJsonBtn" class="btn" type="button">Copy JSON</button>
         <button id="refreshBtn" class="btn" type="button">Refresh Now</button>
       </div>
     </header>
@@ -261,12 +262,16 @@
 
     function pillClass(state, isBad) {
       if (isBad) return "err";
-      if (state === "healthy" || state === "closed" || state === "fresh") return "ok";
-      if (state === "degraded" || state === "half_open" || state === "stale") return "warn";
+      const norm = String(state || "").toLowerCase();
+      if (norm === "healthy" || norm === "closed" || norm === "fresh") return "ok";
+      if (norm === "degraded" || norm === "half_open" || norm === "stale") return "warn";
       return "err";
     }
 
+    let lastSnapshot = null;
+
     function renderSnapshot(data) {
+      lastSnapshot = data;
       const pill = document.getElementById("statusPill");
       pill.textContent = String(data.status || "unknown").toUpperCase();
       pill.className = "pill " + pillClass(data.status, false);
@@ -318,7 +323,7 @@
           "<tr>" +
           "<td><strong>" + esc(b.id) + "</strong><div class='sub'><code>" + esc(b.host) + ":" + esc(b.port) + "</code></div></td>" +
           "<td><span class='pill " + pillClass(healthState, !b.healthy) + "'>" + esc(healthText) + "</span> <span class='sub'>" + esc(age) + "</span></td>" +
-          "<td><span class='pill " + pillClass(b.circuit_state, b.circuit_state === "open") + "'>" + esc(b.circuit_state) + "</span></td>" +
+          "<td><span class='pill " + pillClass(b.circuit_state, String(b.circuit_state || "").toUpperCase() === "OPEN") + "'>" + esc(b.circuit_state) + "</span></td>" +
           "<td>" + esc(b.active_connections) + " / " + esc(b.total_connections) + "</td>" +
           "<td>" + (lat.p50_ms ?? "-") + " / " + (lat.p95_ms ?? "-") + "</td>" +
           "<td>" + esc(b.total_failures) + " (seq " + esc(b.consecutive_failures) + ")</td>" +
@@ -341,6 +346,24 @@
       } catch (_) {}
     }
 
+    async function copySnapshotJson() {
+      const btn = document.getElementById("copyJsonBtn");
+      if (!lastSnapshot) return;
+      const payload = JSON.stringify(lastSnapshot, null, 2);
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(payload);
+        } else {
+          throw new Error("Clipboard unavailable");
+        }
+        btn.textContent = "Copied!";
+      } catch (_) {
+        btn.textContent = "Copy Unavailable";
+      }
+      setTimeout(function () { btn.textContent = "Copy JSON"; }, 1600);
+    }
+
+    document.getElementById("copyJsonBtn").addEventListener("click", copySnapshotJson);
     document.getElementById("refreshBtn").addEventListener("click", refreshMetrics);
     refreshMetrics();
     setInterval(refreshMetrics, 3000);

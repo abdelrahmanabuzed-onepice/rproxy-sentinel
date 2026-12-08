@@ -188,6 +188,10 @@ class AsyncTCPReverseProxy:
         client_reader: asyncio.StreamReader,
         client_writer: asyncio.StreamWriter,
     ) -> None:
+        if not self._running:
+            self.metrics.record_rejected(count_as_error=False)
+            client_writer.close()
+            return
         peer_ip = self._extract_peer_ip(client_writer)
         safe_peer = format_host(peer_ip, redact=self.config.redact_public_ips) if peer_ip else "unknown"
 
@@ -318,7 +322,7 @@ class AsyncTCPReverseProxy:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.metrics.total_errors += 1
+            self.metrics.record_error()
             logger.debug(
                 "Connection relay error: %s",
                 redact_text(str(exc), redact=self.config.redact_public_ips),
@@ -367,9 +371,8 @@ class AsyncTCPReverseProxy:
             first_exc: Optional[BaseException] = None
             for task in done:
                 exc = task.exception()
-                if exc is not None:
+                if exc is not None and first_exc is None:
                     first_exc = exc
-                    break
 
             if first_exc is not None:
                 for task in pending:
@@ -377,7 +380,7 @@ class AsyncTCPReverseProxy:
                 await asyncio.gather(*pending, return_exceptions=True)
                 if isinstance(first_exc, asyncio.CancelledError):
                     raise first_exc
-                self.metrics.total_errors += 1
+                self.metrics.record_error()
                 return True
 
             if pending:
@@ -386,7 +389,7 @@ class AsyncTCPReverseProxy:
                     if isinstance(res, asyncio.CancelledError):
                         raise res
                     if isinstance(res, Exception):
-                        self.metrics.total_errors += 1
+                        self.metrics.record_error()
                         relay_error = True
         except asyncio.CancelledError:
             for task in (c2b, b2c):
